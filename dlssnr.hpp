@@ -1586,6 +1586,14 @@ inline constexpr float kChromaClampStops = 1.f;
 // correction g(m_P)/g(m_N) (harness: 0.004).  The default stays 0 until an
 // in-game A/B with readback; both modes feed the model an identical proxy.
 inline constexpr uint32_t kTransferMode = 0;
+// The same choice for the scene-linear stages (Render and Upscaled on a float
+// HDR source).  Their proxy places bright skin on the Display shoulder, where
+// the consistent correction inverts a nearly flat curve: one 8-bit code of
+// model error became about -0.1 stop, darkening only, because brightening
+// saturates at code 255 - irregular dark smudges on faces, worst on small
+// distant ones.  Bounded keeps a code at about 0.013 stop.  Present feeds
+// display-referred values (at most 1.0) and keeps NRTransferMode.
+inline constexpr uint32_t kSceneTransferMode = 0;
 // Style highlight guard (v8.0.1, the CONTROL Resonant field report): the
 // Natural/Cinematic DLSSNR styles carry a filmic tone look that darkens
 // bright regions (measured -0.44 stops on a near-white field area, read as
@@ -2034,6 +2042,13 @@ inline std::atomic<float> color_strength = defaults::kColorStrength;
 // v9 Phase 6 bounded log-space transfer (see defaults).
 inline std::atomic<float> chroma_clamp_stops = defaults::kChromaClampStops;
 inline std::atomic<uint32_t> transfer_mode = defaults::kTransferMode;
+inline std::atomic<uint32_t> scene_transfer_mode = defaults::kSceneTransferMode;
+// NRTransferMode serves the Present stage, NRSceneTransferMode Render/Upscaled.
+inline uint32_t ActiveTransferMode() {
+  return stages::active_point == stages::Point::Present
+      ? transfer_mode.load(std::memory_order_relaxed)
+      : scene_transfer_mode.load(std::memory_order_relaxed);
+}
 // Style highlight guard bound (see defaults), stops.
 inline std::atomic<float> style_highlight_guard = defaults::kStyleHighlightGuard;
 inline std::atomic<uint32_t> display_pedestal = defaults::kDisplayPedestal;
@@ -7156,8 +7171,7 @@ inline void LogFrameContract(
           << " normalization=" << (frame_divisor > 0.f ? "fixed" : "gpu-frame")
           << " divisor=" << frame_divisor
           << " transfer="
-          << (transfer_mode.load(std::memory_order_relaxed) == 1u
-                  ? "consistent" : "ratio")
+          << (ActiveTransferMode() == 1u ? "consistent" : "ratio")
           << " guard="
           << style_highlight_guard.load(std::memory_order_relaxed)
           << " governor="
@@ -7359,7 +7373,7 @@ inline V6CodecConstants MakeV6Constants(
       chroma_clamp_stops,
       0.f,
       0u,
-      transfer_mode.load(std::memory_order_relaxed),
+      ActiveTransferMode(),
       style_highlight_guard.load(std::memory_order_relaxed),
       display_pedestal.load(std::memory_order_relaxed)};
 }
@@ -19553,6 +19567,9 @@ inline constexpr Setting kSetChromaClamp{
     SettingEffect::kNone};
 inline constexpr Setting kSetTransferMode{
     "NRTransferMode", &transfer_mode, defaults::kTransferMode, SettingEffect::kNone};
+inline constexpr Setting kSetSceneTransferMode{
+    "NRSceneTransferMode", &scene_transfer_mode, defaults::kSceneTransferMode,
+    SettingEffect::kNone};
 // Resolve-side like the transfer mode: applies on the next frame, no
 // history reset, and 0 is the previous math bit for bit.
 inline constexpr Setting kSetStyleHighlightGuard{
@@ -19675,7 +19692,7 @@ inline constexpr const Setting* kFixesSettings[] = {
     &kSetCodecMode,       &kSetProxyAnchor,      &kSetSourceEncoding,
     &kSetLinearUnitNits,  &kSetSourcePrimaries,  &kSetPqCalibration,
     &kSetDiffuseWhite,    &kSetPaperWhiteScale,
-    &kSetChromaClamp,     &kSetTransferMode,
+    &kSetChromaClamp,     &kSetTransferMode,     &kSetSceneTransferMode,
     &kSetStyleHighlightGuard, &kSetDisplayPedestal, &kSetNeuralFloorGuard,
     &kSetFeedMode,        &kSetNormGovernor,     &kSetNormAttack,
     &kSetNormRelease,     &kSetNormCutAware,     &kSetNormSlew,
@@ -20629,6 +20646,13 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
       "  Consistent also undoes the curve's gain change, damped where the"
       " curve is too flat to invert.  The model sees the same input either"
       " way.");
+  ChoiceSetting(
+      text, kSetSceneTransferMode, "Neural transfer (Render / Upscaled)", kTransferModes,
+      "The neural transfer for the Render and Upscaled stages, whose input is"
+      " the game's scene-linear HDR.  There bright skin sits on the curve's"
+      " flat shoulder, and Consistent turns model noise into dark smudges on"
+      " faces; Bounded ratio avoids that.  The setting above then applies to"
+      " Present only.");
   SliderSetting(
       text, kSetStyleHighlightGuard, "Style highlight guard (stops)", 0.f, 2.f,
       "%.2f",
@@ -22222,6 +22246,7 @@ inline void LoadConfiguration() {
   float saved_color = defaults::kColorStrength;
   float saved_chroma_clamp = defaults::kChromaClampStops;
   uint32_t saved_transfer_mode = defaults::kTransferMode;
+  uint32_t saved_scene_transfer_mode = defaults::kSceneTransferMode;
   uint32_t saved_display_pedestal = defaults::kDisplayPedestal;
   uint32_t saved_feed_mode = defaults::kFeedMode;
   uint32_t saved_norm_governor = defaults::kNormGovernor;
@@ -22368,6 +22393,8 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRChromaClamp", saved_chroma_clamp);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRTransferMode", saved_transfer_mode);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRSceneTransferMode", saved_scene_transfer_mode);
   float saved_style_guard = defaults::kStyleHighlightGuard;
   reshade::get_config_value(
       nullptr, kConfigSection, "NRStyleHighlightGuard", saved_style_guard);
@@ -22972,6 +22999,9 @@ inline void LoadConfiguration() {
       "NRChromaClamp");
   transfer_mode = SanitizeEnumKey(
       saved_transfer_mode, defaults::kTransferMode, 0u, 1u, "NRTransferMode");
+  scene_transfer_mode = SanitizeEnumKey(
+      saved_scene_transfer_mode, defaults::kSceneTransferMode, 0u, 1u,
+      "NRSceneTransferMode");
   style_highlight_guard = SanitizeFloatKey(
       saved_style_guard, defaults::kStyleHighlightGuard, 0.f, 2.f,
       "NRStyleHighlightGuard");
