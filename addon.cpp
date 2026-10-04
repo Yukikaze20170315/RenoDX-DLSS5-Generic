@@ -17,6 +17,13 @@
 
 #include "lastgasp.hpp"
 
+extern "C" __declspec(dllexport) uint32_t __cdecl DLSS5StageProtocolVersion() {
+  return 1;
+}
+extern "C" __declspec(dllexport) uint32_t __cdecl DLSS5GetStagePlan() {
+  return renodx::addons::dlss5::stages::Snapshot().packed;
+}
+
 #if defined(RENODX_DLSS5_DEBUG)
 extern "C" __declspec(dllexport) constexpr const char* NAME =
     "DLSS 5 Neural Rendering (Debug)";

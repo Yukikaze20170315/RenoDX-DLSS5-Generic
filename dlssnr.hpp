@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "debug.hpp"
+#include "stage_plan.hpp"
 
 #include <d3d12.h>
 #include <detours.h>
@@ -218,6 +219,7 @@ enum class DirectLoadState : uint8_t {
 // frame (double motion integration -> ghosting), while separate handles keep
 // the 1:1 evaluate-per-frame history each pass was trained for.
 constexpr uint32_t kMaxNrPasses = 4;
+constexpr uint32_t kMaxNrChannels = stages::kChannels;
 // Contract-debounce window: a new NR working-resolution contract must hold
 // for this many consecutive frames before NR features and the workset are
 // recreated (see FeatureState::debounce_* and ProcessInline).
@@ -265,6 +267,7 @@ struct NrFeatureSlot {
   // off to the slow interval.
   uint32_t fail_count = 0;
   uint64_t configuration_generation = 0;
+  uint32_t stage_plan = 0;
   // Set at slot creation and consumed by the slot's first evaluate so a newly
   // created stacked pass starts from clean history without touching the
   // global reset epoch (a new slot must never reset older slots or another
@@ -1014,6 +1017,7 @@ inline void** get_module_filename_iat = nullptr;
 inline void* original_get_module_filename = nullptr;
 inline GetModuleFileNameWFn real_get_module_filename = nullptr;
 inline std::unordered_map<const NVSDK_NGX_Handle*, FeatureState> features;
+inline std::map<const NVSDK_NGX_Handle*, uint8_t> render_stage_handles;
 // Create-time record of EVERY NGX feature handle whose CreateFeature we
 // intercepted (the features map holds DLSS/DLSSD contracts only).  Evaluates
 // gate on this: a handle known to belong to another feature (DLSSG multi-frame
@@ -1739,8 +1743,9 @@ inline std::atomic_bool auto_fg_fallback_active{false};
 // The pre-SR selection as the evaluate paths ask for it: a view of
 // hook_point, so there is one stored insertion point.
 struct PreSrSelection {
-  bool load(std::memory_order order = std::memory_order_seq_cst) const {
-    return hook_point.load(order) == kHookRender && !screenshot::WantsFinalPresent();
+  bool load(std::memory_order = std::memory_order_seq_cst) const {
+    return stages::Current().Count(stages::Point::Render) != 0
+        && !screenshot::WantsFinalPresent();
   }
 };
 inline constexpr PreSrSelection nr_before_upscale{};
@@ -1759,11 +1764,10 @@ inline std::atomic_bool present_ui_correction = defaults::kPresentUiCorrection;
 // The verdict, the card and the DLSS hint follow it: the D3D12-only build
 // once reported path=present while the D3D11 bridge ran the Upscaled path
 // on 239 of 240 evaluates.
-inline bool PresentHookServes(bool include_auto = true) {
+inline bool PresentHookServes(bool = true) {
   // Vulkan (v8.1): the Present hook point has no Vulkan path; the evaluates
   // keep Upscaled (vulkan_path.hpp counts vk[present_fallback=]).
-  return (hook_point.load(std::memory_order_relaxed) == kHookPresent
-          || (include_auto && auto_fg_fallback_active.load(std::memory_order_relaxed))
+  return (stages::Current().Count(stages::Point::Present) != 0
           || screenshot::WantsFinalPresent())
          && !vulkan_present_seen.load(std::memory_order_relaxed)
          && (!D3D11OnlySession() || Dx11NativeRoute());
@@ -1851,32 +1855,62 @@ inline std::atomic_uint32_t source_primaries = defaults::kSourcePrimaries;
 inline std::atomic<float> linear_unit_nits = defaults::kLinearUnitNits;
 // NR stacking (v5): chained feature-18 passes.  1 (default) is the original
 // single-pass behavior.  Pass 1 uses the existing global strength controls
-// (NRIntensity / NRTransferStrength / NRColorStrength); passes 2..kMaxNrPasses
+// (NRIntensity / NRTransferStrength / NRColorStrength); passes 2..kMaxNrChannels
 // have their own intensity and decode-blend strengths so the stack can be
 // tuned pass by pass.
 inline std::atomic_uint32_t stack_passes = defaults::kStackPasses;
-inline std::atomic<float> pass_intensity[kMaxNrPasses - 1] = {
-    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength};
-inline std::atomic<float> pass_transfer_strength[kMaxNrPasses - 1] = {
-    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength};
-inline std::atomic<float> pass_color_strength[kMaxNrPasses - 1] = {
-    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength};
+inline std::atomic<float> pass_intensity[kMaxNrChannels - 1] = {
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength};
+inline std::atomic<float> pass_transfer_strength[kMaxNrChannels - 1] = {
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength};
+inline std::atomic<float> pass_color_strength[kMaxNrChannels - 1] = {
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength,
+    defaults::kPassStrength, defaults::kPassStrength};
 // Per-pass model steering (group G, NGX parameters only): a pass whose
 // "Same as pass 1" is on sends pass 1's values, the Look section's.
-inline std::atomic_bool pass_follow[kMaxNrPasses - 1] = {
-    defaults::kPassFollow, defaults::kPassFollow, defaults::kPassFollow};
-inline std::atomic_uint32_t pass_style[kMaxNrPasses - 1] = {
-    defaults::kStyle, defaults::kStyle, defaults::kStyle};
-inline std::atomic<float> pass_local_tone[kMaxNrPasses - 1] = {
-    defaults::kLocalTone, defaults::kLocalTone, defaults::kLocalTone};
-inline std::atomic<float> pass_local_structure[kMaxNrPasses - 1] = {
-    defaults::kLocalStructure, defaults::kLocalStructure, defaults::kLocalStructure};
-inline std::atomic<float> pass_skin_structure[kMaxNrPasses - 1] = {
-    defaults::kSkinStructure, defaults::kSkinStructure, defaults::kSkinStructure};
-inline std::atomic_bool pass_auto_mask[kMaxNrPasses - 1] = {
-    defaults::kAutoMask, defaults::kAutoMask, defaults::kAutoMask};
-inline std::atomic_bool pass_ui_correction[kMaxNrPasses - 1] = {
-    defaults::kUiCorrection, defaults::kUiCorrection, defaults::kUiCorrection};
+inline std::atomic_bool pass_follow[kMaxNrChannels - 1] = {
+    defaults::kPassFollow, defaults::kPassFollow, defaults::kPassFollow,
+    defaults::kPassFollow, defaults::kPassFollow, defaults::kPassFollow,
+    defaults::kPassFollow, defaults::kPassFollow, defaults::kPassFollow,
+    defaults::kPassFollow, defaults::kPassFollow};
+inline std::atomic_uint32_t pass_style[kMaxNrChannels - 1] = {
+    defaults::kStyle, defaults::kStyle, defaults::kStyle,
+    defaults::kStyle, defaults::kStyle, defaults::kStyle,
+    defaults::kStyle, defaults::kStyle, defaults::kStyle,
+    defaults::kStyle, defaults::kStyle};
+inline std::atomic<float> pass_local_tone[kMaxNrChannels - 1] = {
+    defaults::kLocalTone, defaults::kLocalTone, defaults::kLocalTone,
+    defaults::kLocalTone, defaults::kLocalTone, defaults::kLocalTone,
+    defaults::kLocalTone, defaults::kLocalTone, defaults::kLocalTone,
+    defaults::kLocalTone, defaults::kLocalTone};
+inline std::atomic<float> pass_local_structure[kMaxNrChannels - 1] = {
+    defaults::kLocalStructure, defaults::kLocalStructure, defaults::kLocalStructure,
+    defaults::kLocalStructure, defaults::kLocalStructure, defaults::kLocalStructure,
+    defaults::kLocalStructure, defaults::kLocalStructure, defaults::kLocalStructure,
+    defaults::kLocalStructure, defaults::kLocalStructure};
+inline std::atomic<float> pass_skin_structure[kMaxNrChannels - 1] = {
+    defaults::kSkinStructure, defaults::kSkinStructure, defaults::kSkinStructure,
+    defaults::kSkinStructure, defaults::kSkinStructure, defaults::kSkinStructure,
+    defaults::kSkinStructure, defaults::kSkinStructure, defaults::kSkinStructure,
+    defaults::kSkinStructure, defaults::kSkinStructure};
+inline std::atomic_bool pass_auto_mask[kMaxNrChannels - 1] = {
+    defaults::kAutoMask, defaults::kAutoMask, defaults::kAutoMask,
+    defaults::kAutoMask, defaults::kAutoMask, defaults::kAutoMask,
+    defaults::kAutoMask, defaults::kAutoMask, defaults::kAutoMask,
+    defaults::kAutoMask, defaults::kAutoMask};
+inline std::atomic_bool pass_ui_correction[kMaxNrChannels - 1] = {
+    defaults::kUiCorrection, defaults::kUiCorrection, defaults::kUiCorrection,
+    defaults::kUiCorrection, defaults::kUiCorrection, defaults::kUiCorrection,
+    defaults::kUiCorrection, defaults::kUiCorrection, defaults::kUiCorrection,
+    defaults::kUiCorrection, defaults::kUiCorrection};
 // The NR look stage's settings (look::Settings, field for field).  Live: the
 // chain snapshots them once per frame (LookSettingsSnapshot); NRLookMode,
 // Stabilize and Upsampling also decide which surfaces a workset allocates.
@@ -2086,16 +2120,19 @@ inline uint32_t next_workset_id = 1;
 // 2..kMaxNrPasses have their own controls, shown in the overlay as passes are
 // enabled.
 inline float PassIntensity(uint32_t pass_index) {
+  pass_index = stages::Channel(pass_index);
   return pass_index == 0
       ? intensity.load()
       : pass_intensity[pass_index - 1].load();
 }
 inline float PassTransferStrength(uint32_t pass_index) {
+  pass_index = stages::Channel(pass_index);
   return pass_index == 0
       ? transfer_strength.load()
       : pass_transfer_strength[pass_index - 1].load();
 }
 inline float PassColorStrength(uint32_t pass_index) {
+  pass_index = stages::Channel(pass_index);
   return pass_index == 0
       ? color_strength.load()
       : pass_color_strength[pass_index - 1].load();
@@ -2104,7 +2141,8 @@ inline float PassColorStrength(uint32_t pass_index) {
 // and for every pass whose "Same as pass 1" is on, the pass's otherwise.
 template <typename T>
 inline T PassModel(uint32_t pass_index, const std::atomic<T>& pass_one,
-                   const std::atomic<T> (&passes)[kMaxNrPasses - 1]) {
+                   const std::atomic<T> (&passes)[stages::kChannels - 1]) {
+  pass_index = stages::Channel(pass_index);
   return pass_index == 0 || pass_follow[pass_index - 1].load()
       ? pass_one.load()
       : passes[pass_index - 1].load();
@@ -2515,11 +2553,12 @@ inline std::atomic<uint32_t> dedupe_mode = kDedupePerEvaluate;
 // the call chain in both modes; the per-present rule applies in mode 0.
 inline bool AdmitOutputPass(const ID3D12Resource* resource, const void* handle) {
   if (synthetic_handles.count(handle) == 0) evaluate_chain.ngx_owned = true;
-  if (evaluate_chain.Injected(resource)) {
+  if (evaluate_chain.Injected(resource, static_cast<uint32_t>(stages::active_point))) {
     CountNrDecline(NrDeclineReason::kNestedMirror);
     return false;
   }
   if (dedupe_mode.load(std::memory_order_relaxed) == kDedupePerPresent
+      && stages::active_point == stages::Point::Upscaled
       && !OutputPassAllowed(resource, handle)) {
     CountNrDecline(NrDeclineReason::kDuplicateOutputThisPresent);
     return false;
@@ -2531,10 +2570,11 @@ inline bool AdmitOutputPass(const ID3D12Resource* resource, const void* handle) 
 // per-present mode calls: under the default per-evaluate mode the map write
 // (a node and a vector allocation per output per present) was never read.
 inline void RecordOutputPass(const ID3D12Resource* resource, const void* handle) {
-  if (dedupe_mode.load(std::memory_order_relaxed) == kDedupePerPresent) {
+  if (dedupe_mode.load(std::memory_order_relaxed) == kDedupePerPresent
+      && stages::active_point == stages::Point::Upscaled) {
     processed_outputs[resource].push_back(handle);
   }
-  evaluate_chain.MarkInjected(resource);
+  evaluate_chain.MarkInjected(resource, static_cast<uint32_t>(stages::active_point));
 }
 
 inline decltype(&slEvaluateFeature) real_streamline_evaluate = nullptr;
@@ -6547,6 +6587,7 @@ inline bool EnsureNrFeature(
   slot.tracked_since_create =
       queue_tracking_active.load(std::memory_order_relaxed);
   slot.configuration_generation = configuration_generation.load();
+  slot.stage_plan = stages::Current().packed;
   slot.nr_hdr_mode = resources.hdr_mode;
   slot.pending_reset = true;
   // fail_count is NOT cleared here: only a successful evaluate proves the
@@ -6689,7 +6730,7 @@ inline void SetModelParameters(NrFeatureSlot& slot, uint32_t slot_index,
   // deliberately stateless - reset on every frame.
   const bool do_reset = StackSlotNeedsReset(
       chained_temporal_history.load(),
-      slot_index,
+      stages::Channel(slot_index),
       slot.pending_reset,
       frame_reset,
       slot.acknowledged_reset_epoch,
@@ -8772,14 +8813,20 @@ __declspec(noinline) inline void LogNrStackFailure(
 
 __declspec(noinline) inline void LogNrEvaluationSuccess(
     const char* path_name, uint64_t count, const FinalResources& res,
-    const EvaluationContract& frame, uint32_t requested_stack, bool pre_sr) {
+    const EvaluationContract& frame, uint32_t requested_stack,
+    uint32_t model_passes, uint32_t bypassed_passes) {
+  const auto stage = stages::active_point;
   std::ostringstream message;
   message << path_name << " feature 18 evaluation succeeded (count=" << count
           << ", NR input " << res.input_width << 'x' << res.input_height
           << " (guides " << frame.input_width << 'x' << frame.input_height
           << "), output " << res.width << 'x' << res.height
-          << ", " << requested_stack << " stack pass(es) ["
-          << (pre_sr ? "pre-SR" : "native") << "])";
+          << ", stage=" << (stage == stages::Point::Render ? "render"
+                               : stage == stages::Point::Upscaled ? "upscaled" : "present")
+          << " requested=" << requested_stack << " model_passes=" << model_passes
+          << " bypassed=" << bypassed_passes
+          << " warmup_pending=" << (requested_stack - model_passes - bypassed_passes)
+          << " plan=" << stages::Current().packed << ')';
   Log(reshade::log::level::info, message.str());
 }
 
@@ -8820,6 +8867,21 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
   screenshot::SetPendingDiagnosticMeta(meta.str());
 }
 
+inline uint32_t BridgeStagePlan() {
+  const HMODULE bridge = GetModuleHandleW(L"dlss5-bridge.addon64");
+  if (bridge == nullptr) return 0u;
+  using Query = uint32_t(__cdecl*)();
+  const auto version = reinterpret_cast<Query>(
+      GetProcAddress(bridge, "DLSS5BridgeStageProtocolVersion"));
+  const auto query = reinterpret_cast<Query>(
+      GetProcAddress(bridge, "DLSS5BridgeActiveStagePlan"));
+  if (version == nullptr || version() != 1u || query == nullptr) return 0u;
+  const uint32_t value = query();
+  return (value & 0x80000000u) != 0
+          && stages::Plan{value & ~0x80000000u}.Valid()
+      ? value : 0u;
+}
+
 inline bool ProcessInline(
     ID3D12GraphicsCommandList* command_list,
     const NVSDK_NGX_Handle* handle,
@@ -8827,6 +8889,12 @@ inline bool ProcessInline(
     bool* command_list_touched = nullptr,
     // The Present hook point's frame (present_path.hpp); null everywhere else.
     const PresentTarget* present = nullptr) {
+  const uint32_t carrier = BridgeStagePlan();
+  const stages::Scope stage_scope(
+      present != nullptr || (carrier & 0x80000000u) != 0
+          ? stages::Point::Present : stages::Point::Upscaled,
+      (carrier & 0x80000000u) != 0 ? stages::Plan{carrier & 511u} : stages::Current());
+  if (stages::Count() == 0) return false;
   // Every caller counted its own terminal for these before calling, so a
   // false here is one it already named - except NR switched off in between
   // (the overlay's toggle, another thread), which this evaluate's terminal
@@ -9108,7 +9176,7 @@ inline bool ProcessInline(
   ComputeNrWorkingResolution(
       width, height, current.input_width, current.input_height,
       nr_input_width, nr_input_height);
-  const uint32_t requested_stack = std::clamp(stack_passes.load(), 1u, kMaxNrPasses);
+  const uint32_t requested_stack = stages::Count();
   const bool dims_committed =
       CommitNrResolution(feature, nr_input_width, nr_input_height);
   LogNrWorkingResolutionReduced(width, height, nr_input_width, nr_input_height);
@@ -9123,8 +9191,8 @@ inline bool ProcessInline(
   // field reported flicker on pans below ~85%.
   const bool dimensions_changed = dims_committed;
   const bool configuration_changed = feature.slots[0].handle != nullptr
-      && feature.slots[0].configuration_generation
-          != configuration_generation.load();
+      && (feature.slots[0].configuration_generation != configuration_generation.load()
+          || feature.slots[0].stage_plan != stages::Current().packed);
   // The NR features are created with the HDR/AutoExposure create flags baked
   // in; recreate them all if the HDR mode changes so the flags match the
   // content (stack passes share one HDR mode).
@@ -9534,6 +9602,8 @@ inline bool ProcessInline(
   // v6 audit issue 23: `executed` alone cannot distinguish a frame that ran
   // the model from a rule-3 bypass frame whose passes only copied through.
   bool model_evaluated = false;
+  uint32_t model_passes = 0;
+  uint32_t bypassed_passes = 0;
   // Strengths of the last EXECUTED pass, consumed by the v6 pedestal and
   // commit dispatches after the loop.
   float final_pass_transfer = 0.f;
@@ -9614,6 +9684,7 @@ inline bool ProcessInline(
       executed = static_cast<int32_t>(pass);
       final_pass_transfer = 0.f;
       final_pass_color = 0.f;
+      ++bypassed_passes;
       continue;
     }
 
@@ -9789,6 +9860,7 @@ inline bool ProcessInline(
       failed_pass = pass;
       break;
     }
+    ++model_passes;
     last_model_pass = static_cast<int32_t>(pass);
     // Decode pass: blend the neural result over this pass's reference image
     // and upscale from the NR working resolution to the output resolution.
@@ -10176,11 +10248,13 @@ inline bool ProcessInline(
   // still says when its first frame was recorded.  Code Vein II's log ended
   // on the first Present evaluate after 5040 Upscaled successes had spent
   // the shared 1/60/600, and could not say whether that evaluate returned.
-  static std::atomic_uint64_t path_successes[2];
+  static std::atomic_uint64_t path_successes[3];
   const uint64_t path_count =
-      path_successes[present != nullptr ? 1 : 0].fetch_add(1, std::memory_order_relaxed) + 1;
-  if (path_count == 1 || path_count == 60 || path_count == 600) {
-    LogNrEvaluationSuccess(path_name, path_count, res, frame, requested_stack, false);
+      path_successes[static_cast<uint32_t>(stages::active_point)].fetch_add(
+          1, std::memory_order_relaxed) + 1;
+  if (path_count <= 4 || path_count == 60 || path_count % 600 == 0) {
+    LogNrEvaluationSuccess(path_name, path_count, res, frame, requested_stack,
+                           model_passes, bypassed_passes);
   }
   return true;
 }
@@ -10237,6 +10311,20 @@ inline void RestorePreSrColor(
   swap.color = nullptr;
 }
 
+inline const NVSDK_NGX_Handle* RenderStageHandle(
+    const NVSDK_NGX_Handle* source, const NVSDK_NGX_Parameter* parameters) {
+  const auto* alias = reinterpret_cast<const NVSDK_NGX_Handle*>(
+      &render_stage_handles[source]);
+  if (features.find(alias) == features.end()) {
+    const auto contract = create_contracts.find(source);
+    FeatureState state = contract != create_contracts.end()
+        ? contract->second : DeriveFeatureState(parameters);
+    create_contracts[alias] = state;
+    features.emplace(alias, state);
+  }
+  return alias;
+}
+
 inline bool ProcessInlinePreSR(
     ID3D12GraphicsCommandList* command_list,
     const NVSDK_NGX_Handle* handle,
@@ -10247,6 +10335,8 @@ inline bool ProcessInlinePreSR(
     // recording started - the bool return alone conflates "injected" with
     // "declined before recording").
     bool* commands_recorded = nullptr) {
+  const stages::Scope stage_scope(stages::Point::Render);
+  if (stages::Count() == 0) return false;
   if (!enabled.load() || !nr_before_upscale.load() || command_list == nullptr
       || handle == nullptr || game_parameters == nullptr
       || !IsSupportedInjectionCommandList(command_list)) {
@@ -10379,6 +10469,7 @@ inline bool ProcessInlinePreSR(
     last_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
     return false;
   }
+  handle = RenderStageHandle(handle, game_parameters);
   auto entry = FindOrRegisterFeature(handle, game_parameters, "pre-SR ");
   FeatureState& feature = entry->second;
   FeatureState current = DeriveFeatureState(game_parameters);
@@ -10456,7 +10547,7 @@ inline bool ProcessInlinePreSR(
   // adapt/recreate checks so the NR feature's create flags track it.
   const DXGI_FORMAT color_format = ConcreteResourceFormat(color_desc.Format);
   const uint8_t hdr_mode = FrameHdrMode(color_format, feature.create_flags);
-  const uint32_t requested_stack = std::clamp(stack_passes.load(), 1u, kMaxNrPasses);
+  const uint32_t requested_stack = stages::Count();
   // NR working resolution (v5.1): the same controls as the after path, with
   // the NGX color surface as the reference - pre-SR has no separate output
   // resolution, the game's own DLSS upscales after us.  Scaled mode runs the
@@ -10473,8 +10564,8 @@ inline bool ProcessInlinePreSR(
   LogNrWorkingResolutionReduced(width, height, nr_input_width, nr_input_height);
   const bool dimensions_changed = dims_committed;
   const bool configuration_changed = feature.slots[0].handle != nullptr
-      && feature.slots[0].configuration_generation
-          != configuration_generation.load();
+      && (feature.slots[0].configuration_generation != configuration_generation.load()
+          || feature.slots[0].stage_plan != stages::Current().packed);
   const bool hdr_changed = feature.slots[0].handle != nullptr
       && feature.slots[0].nr_hdr_mode != hdr_mode;
   if (dimensions_changed || configuration_changed || hdr_changed) {
@@ -10775,6 +10866,8 @@ inline bool ProcessInlinePreSR(
   // v6 audit issue 23: see ProcessInline - a rule-3 bypass frame sets
   // `executed` via copies only and must not count as a successful NR frame.
   bool model_evaluated = false;
+  uint32_t model_passes = 0;
+  uint32_t bypassed_passes = 0;
   int32_t last_model_pass = -1;
   // Strengths of the last EXECUTED pass, consumed by the v6 pedestal and
   // commit dispatches after the loop.
@@ -10851,6 +10944,7 @@ inline bool ProcessInlinePreSR(
       executed = static_cast<int32_t>(pass);
       final_pass_transfer = 0.f;
       final_pass_color = 0.f;
+      ++bypassed_passes;
       continue;
     }
 
@@ -11033,6 +11127,7 @@ inline bool ProcessInlinePreSR(
       failed_pass = pass;
       break;
     }
+    ++model_passes;
     UavBarrier(command_list, res.nr_output);
     if (timers_active) {
       gpu_timers::Mark(command_list, gpu_timers::PassEvalEnd(pass));
@@ -11373,6 +11468,7 @@ inline bool ProcessInlinePreSR(
       NVSDK_NGX_Parameter_Color,
       res.pre_sr_color);
   RecordOutputPass(color, handle);
+  RecordOutputPass(res.pre_sr_color, handle);
   if (!model_evaluated) {
     ++bypassed_evaluations;
     CountNrDecline(NrDeclineReason::kSlotWarmupMaturation);
@@ -11392,8 +11488,9 @@ inline bool ProcessInlinePreSR(
   last_input_height = nr_input_height;
   last_output_width = width;
   last_output_height = height;
-  if (count == 1 || count == 60 || count == 600) {
-    LogNrEvaluationSuccess("pre-SR", count, res, frame, requested_stack, true);
+  if (count <= 4 || count == 60 || count % 600 == 0) {
+    LogNrEvaluationSuccess("pre-SR", count, res, frame, requested_stack,
+                           model_passes, bypassed_passes);
   }
   if (timers_active) {
     gpu_timers::End(command_list);
@@ -11413,12 +11510,8 @@ inline bool ProcessStreamlineInline(
     sl::Feature streamline_feature,
     const StreamlineCapture& capture,
     bool* command_list_touched = nullptr) {
-  // The Streamline layer is an "after" insertion point: NR enhances the
-  // finished DLSS output.  With the pre-SR insertion point selected the two
-  // are mutually exclusive, exactly as for the NGX evaluate path - except for
-  // Ray Reconstruction, which keeps the after insertion point (PreSrTakes).
   if (!enabled.load()
-      || (nr_before_upscale.load() && streamline_feature != sl::kFeatureDLSS_RR)
+      || stages::Current().Count(stages::Point::Upscaled) == 0
       || command_list == nullptr
       || !IsSupportedInjectionCommandList(command_list)) {
     return false;
@@ -11625,7 +11718,7 @@ inline bool ProcessStreamlineInline(
         command_list, synthetic_handle, parameters, tag_state(capture.motion.state),
         tag_state(capture.depth.state));
   }
-  const bool processed = !present_takes && ProcessInline(
+  const bool processed = !screenshot::WantsFinalPresent() && ProcessInline(
       command_list, synthetic_handle, parameters, command_list_touched);
   core_destroy_parameters(parameters);
   if (processed) {
@@ -11794,7 +11887,7 @@ inline bool RegisteredDlssEvaluate(const NVSDK_NGX_Handle* handle,
 // before.  Caller must hold runtime_mutex.
 inline std::atomic_bool logged_pre_sr_rr = false;
 inline bool PreSrTakes(const NVSDK_NGX_Handle* handle) {
-  if (!nr_before_upscale.load()) return false;
+  if (!nr_before_upscale.load() || (BridgeStagePlan() & 0x80000000u) != 0) return false;
   NVSDK_NGX_Feature feature = kFeatureDlss;
   if (!KnownHandleFeature(handle, &feature) || feature != kFeatureDlssd) return true;
   if (!logged_pre_sr_rr.exchange(true)) {
@@ -11952,6 +12045,12 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
 // a 2-minute session) accumulated orphans up to the cap.  Returns whether
 // that was the last DLSS feature.  Caller holds runtime_mutex.
 inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle) {
+  if (const auto render = render_stage_handles.find(handle);
+      render != render_stage_handles.end()) {
+    const auto* alias = reinterpret_cast<const NVSDK_NGX_Handle*>(&render->second);
+    ForgetSourceHandleLocked(alias);
+    render_stage_handles.erase(render);
+  }
   const auto entry = features.find(handle);
   if (entry != features.end()) {
     ReleaseAllNrSlots(entry->second, true);
@@ -14277,6 +14376,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     return PassSourceOther(
         [&] { return real(command_list, handle, parameters, callback); });
   }
+  const stages::Scope frame_stage_scope(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;
   const screenshot::EvaluationScope capture_scope;
   const bool nested_in_c_wrapper = inside_game_evaluate_wrapper;
@@ -14436,7 +14536,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     CountNrDecline(NrDeclineReason::kTeardownPending);
     return result;
   }
-  if (PreSrTakes(handle)) return result;
+  if (screenshot::WantsFinalPresent()) return result;
   // The Present hook point: this evaluate lends NR its guides and NR runs
   // at the present (present_path.hpp).  When the present path cannot serve
   // (starved presents, an unusable swapchain) the after path below runs.
@@ -14445,8 +14545,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         command_list, handle, parameters,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    return result;
   }
+  if (stages::Current().Count(stages::Point::Upscaled) == 0
+      && (BridgeStagePlan() & 0x80000000u) == 0) return result;
   // Without a complete restore target the injected binds would be the last
   // thing the game records against - the bindless-engine device-removal
   // class.  Decline the frame instead of polluting it (the game's own image
@@ -14510,6 +14611,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     return PassSourceOther(
         [&] { return real(command_list, handle, parameters, callback); });
   }
+  const stages::Scope frame_stage_scope(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;
   const screenshot::EvaluationScope capture_scope;
   const EvaluateInFlightScope in_flight(true);
@@ -14601,7 +14703,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     CountNrDecline(NrDeclineReason::kTeardownPending);
     return result;
   }
-  if (PreSrTakes(handle)) return result;
+  if (screenshot::WantsFinalPresent()) return result;
   // The Present hook point: this evaluate lends NR its guides and NR runs
   // at the present (present_path.hpp).  When the present path cannot serve
   // (starved presents, an unusable swapchain) the after path below runs.
@@ -14610,8 +14712,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         command_list, handle, parameters,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    return result;
   }
+  if (stages::Current().Count(stages::Point::Upscaled) == 0
+      && (BridgeStagePlan() & 0x80000000u) == 0) return result;
   if (!state_envelope.Admit(
           "after-upscale, C export", NrDeclineReason::kStateShadowUnavailable,
           &logged_state_shadow_skip_c)) {
@@ -15511,6 +15614,7 @@ inline sl::Result HookedStreamlineEvaluate(
               feature, frame, inputs, num_inputs, command_buffer)
         : sl::Result::eErrorInvalidParameter;
   }
+  const stages::Scope frame_stage_scope(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;
   const screenshot::EvaluationScope capture_scope;
   ++intercepted_streamline_evaluations;
@@ -17735,11 +17839,13 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
       return texture_bytes(static_cast<uint32_t>(desc.texture.format), desc.texture.width,
                            desc.texture.height);
     };
-    for (const vk::Workset& workset : feature.worksets) {
-      for (const reshade::api::resource image : workset.images) vk_bytes += image_bytes(image);
-    }
-    for (const vk::LookHistoryVk& history : feature.look_history) {
-      for (const vk::LookHistoryImage& half : history.buffers) vk_bytes += image_bytes(half.image);
+    for (const vk::StageFeature& stage : feature.stages) {
+      for (const vk::Workset& workset : stage.worksets) {
+        for (const reshade::api::resource image : workset.images) vk_bytes += image_bytes(image);
+      }
+      for (const vk::LookHistoryVk& history : stage.look_history) {
+        for (const vk::LookHistoryImage& half : history.buffers) vk_bytes += image_bytes(half.image);
+      }
     }
   }
   live_bytes_max = (std::max)(live_bytes_max, live_bytes);
@@ -18917,8 +19023,15 @@ struct Setting {
   constexpr Setting(const char* name, std::atomic_bool* value, bool stock,
                     SettingEffect change)
       : key(name), b(value), fallback(stock ? 1.f : 0.f), effect(change) {}
+  constexpr Setting(const char* name, stages::Point point, uint32_t stock,
+                    SettingEffect change)
+      : key(name), fallback(static_cast<float>(stock)), effect(change),
+        stage(static_cast<int>(point)) {}
 
   float Get() const {
+    if (stage >= 0) {
+      return static_cast<float>(stages::Snapshot().Count(static_cast<stages::Point>(stage)));
+    }
     if (f != nullptr) return f->load();
     if (u != nullptr) return static_cast<float>(u->load());
     return b->load() ? 1.f : 0.f;
@@ -18928,7 +19041,14 @@ struct Setting {
   }
   // The value alone: no config write, no restart (the Defaults view).
   void Store(float value) const {
-    if (f != nullptr) {
+    if (stage >= 0) {
+      const uint32_t count = static_cast<uint32_t>(std::clamp(
+          std::lround(value), 0l, static_cast<long>(stages::kPerStage)));
+      uint32_t previous = stages::configuration.load(std::memory_order_acquire);
+      while (!stages::configuration.compare_exchange_weak(
+          previous, stages::Plan{previous}.With(static_cast<stages::Point>(stage), count).packed,
+          std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    } else if (f != nullptr) {
       f->store(value);
     } else if (u != nullptr) {
       u->store(static_cast<uint32_t>(std::lround(value)));
@@ -18938,7 +19058,14 @@ struct Setting {
   }
   // Always to the global config file, as PersistConfig explains.
   void Persist() const {
-    if (f != nullptr) {
+    if (stage >= 0) {
+      // Write a complete plan even for a single-row edit, so missing keys
+      // cannot reintroduce a default stage on the next launch.
+      const stages::Plan plan = stages::Snapshot();
+      reshade::set_config_value(nullptr, kConfigSection, "NRRenderPasses", plan.Count(stages::Point::Render));
+      reshade::set_config_value(nullptr, kConfigSection, "NRUpscaledPasses", plan.Count(stages::Point::Upscaled));
+      reshade::set_config_value(nullptr, kConfigSection, "NRPresentPasses", plan.Count(stages::Point::Present));
+    } else if (f != nullptr) {
       reshade::set_config_value(nullptr, kConfigSection, key, f->load());
     } else if (u != nullptr) {
       reshade::set_config_value(nullptr, kConfigSection, key, u->load());
@@ -18960,6 +19087,7 @@ struct Setting {
   std::atomic_bool* b = nullptr;
   float fallback;
   SettingEffect effect;
+  int stage = -1;
 };
 
 inline constexpr Setting kSetEnabled{
@@ -18988,13 +19116,14 @@ inline constexpr Setting kSetAutoMask{
 inline constexpr Setting kSetUiCorrection{
     "NRUICorrection", &ui_correction, defaults::kUiCorrection, SettingEffect::kHistory};
 
-// The three insertion points use differently-dimensioned resource sets and
-// NR features, so a change retires all temporal state.  The working
-// resolution settles through the present path's contract debounce; the
-// panel's discrete choices skip it (CommitResolutionMode).  NRPreUpscale,
-// the older on/off key, is read once for migration (LoadConfiguration).
-inline constexpr Setting kSetHookPoint{
-    "NRHookPoint", &hook_point, defaults::kHookPoint, SettingEffect::kRecreate};
+// Stage counts are views into the single atomic plan. Changing a count
+// retires temporal state because the active channel layout changes.
+inline constexpr Setting kSetRenderPasses{
+    "NRRenderPasses", stages::Point::Render, 0u, SettingEffect::kRecreate};
+inline constexpr Setting kSetUpscaledPasses{
+    "NRUpscaledPasses", stages::Point::Upscaled, 1u, SettingEffect::kRecreate};
+inline constexpr Setting kSetPresentPasses{
+    "NRPresentPasses", stages::Point::Present, 0u, SettingEffect::kRecreate};
 // The Present hook point's own settings (present_path.hpp).  The guides, the
 // encoding, the white level and the UI correction change what the model
 // sees, so they restart its history; which presents run it does not.
@@ -19021,17 +19150,29 @@ inline constexpr Setting kSetResolutionScale{
     "NRResolutionScale", &nr_resolution_scale, defaults::kResolutionScale,
     SettingEffect::kNone};
 
-// Lowering the pass count must free the retired passes' NR feature handles;
-// raising it starts the new passes from clean temporal state.  The per-pass
-// strengths are passes 2..kMaxNrPasses: pass 1 IS the global controls.
-inline constexpr Setting kSetStackPasses{
-    "NRPasses", &stack_passes, defaults::kStackPasses, SettingEffect::kRecreate};
+// Channels 2..12 have independent strengths; channel 1 uses the global keys.
 inline constexpr Setting kSetPassIntensity[] = {
     {"NRPass2Intensity", &pass_intensity[0], defaults::kPassStrength,
      SettingEffect::kHistory},
     {"NRPass3Intensity", &pass_intensity[1], defaults::kPassStrength,
      SettingEffect::kHistory},
     {"NRPass4Intensity", &pass_intensity[2], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass5Intensity", &pass_intensity[3], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass6Intensity", &pass_intensity[4], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass7Intensity", &pass_intensity[5], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass8Intensity", &pass_intensity[6], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass9Intensity", &pass_intensity[7], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass10Intensity", &pass_intensity[8], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass11Intensity", &pass_intensity[9], defaults::kPassStrength,
+     SettingEffect::kHistory},
+    {"NRPass12Intensity", &pass_intensity[10], defaults::kPassStrength,
      SettingEffect::kHistory}};
 // A pass's Transfer and Color act in its resolve, after NR, like pass 1's
 // NRTransferStrength / NRColorStrength: no history restart.
@@ -19041,6 +19182,22 @@ inline constexpr Setting kSetPassTransfer[] = {
     {"NRPass3Transfer", &pass_transfer_strength[1], defaults::kPassStrength,
      SettingEffect::kNone},
     {"NRPass4Transfer", &pass_transfer_strength[2], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass5Transfer", &pass_transfer_strength[3], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass6Transfer", &pass_transfer_strength[4], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass7Transfer", &pass_transfer_strength[5], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass8Transfer", &pass_transfer_strength[6], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass9Transfer", &pass_transfer_strength[7], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass10Transfer", &pass_transfer_strength[8], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass11Transfer", &pass_transfer_strength[9], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass12Transfer", &pass_transfer_strength[10], defaults::kPassStrength,
      SettingEffect::kNone}};
 inline constexpr Setting kSetPassColor[] = {
     {"NRPass2Color", &pass_color_strength[0], defaults::kPassStrength,
@@ -19048,10 +19205,26 @@ inline constexpr Setting kSetPassColor[] = {
     {"NRPass3Color", &pass_color_strength[1], defaults::kPassStrength,
      SettingEffect::kNone},
     {"NRPass4Color", &pass_color_strength[2], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass5Color", &pass_color_strength[3], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass6Color", &pass_color_strength[4], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass7Color", &pass_color_strength[5], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass8Color", &pass_color_strength[6], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass9Color", &pass_color_strength[7], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass10Color", &pass_color_strength[8], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass11Color", &pass_color_strength[9], defaults::kPassStrength,
+     SettingEffect::kNone},
+    {"NRPass12Color", &pass_color_strength[10], defaults::kPassStrength,
      SettingEffect::kNone}};
-static_assert(std::size(kSetPassIntensity) == kMaxNrPasses - 1
-              && std::size(kSetPassTransfer) == kMaxNrPasses - 1
-              && std::size(kSetPassColor) == kMaxNrPasses - 1);
+static_assert(std::size(kSetPassIntensity) == kMaxNrChannels - 1
+              && std::size(kSetPassTransfer) == kMaxNrChannels - 1
+              && std::size(kSetPassColor) == kMaxNrChannels - 1);
 // Per-pass model steering (group G): each steers the model, so a change
 // resets the temporal history like its pass-1 counterpart does.
 inline constexpr Setting kSetPassFollow[] = {
@@ -19060,6 +19233,22 @@ inline constexpr Setting kSetPassFollow[] = {
     {"NRPass3FollowPass1", &pass_follow[1], defaults::kPassFollow,
      SettingEffect::kHistory},
     {"NRPass4FollowPass1", &pass_follow[2], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass5FollowPass1", &pass_follow[3], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass6FollowPass1", &pass_follow[4], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass7FollowPass1", &pass_follow[5], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass8FollowPass1", &pass_follow[6], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass9FollowPass1", &pass_follow[7], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass10FollowPass1", &pass_follow[8], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass11FollowPass1", &pass_follow[9], defaults::kPassFollow,
+     SettingEffect::kHistory},
+    {"NRPass12FollowPass1", &pass_follow[10], defaults::kPassFollow,
      SettingEffect::kHistory}};
 inline constexpr Setting kSetPassStyle[] = {
     {"NRPass2Style", &pass_style[0], defaults::kStyle,
@@ -19067,6 +19256,22 @@ inline constexpr Setting kSetPassStyle[] = {
     {"NRPass3Style", &pass_style[1], defaults::kStyle,
      SettingEffect::kHistory},
     {"NRPass4Style", &pass_style[2], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass5Style", &pass_style[3], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass6Style", &pass_style[4], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass7Style", &pass_style[5], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass8Style", &pass_style[6], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass9Style", &pass_style[7], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass10Style", &pass_style[8], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass11Style", &pass_style[9], defaults::kStyle,
+     SettingEffect::kHistory},
+    {"NRPass12Style", &pass_style[10], defaults::kStyle,
      SettingEffect::kHistory}};
 inline constexpr Setting kSetPassLocalTone[] = {
     {"NRPass2LocalTone", &pass_local_tone[0], defaults::kLocalTone,
@@ -19074,6 +19279,22 @@ inline constexpr Setting kSetPassLocalTone[] = {
     {"NRPass3LocalTone", &pass_local_tone[1], defaults::kLocalTone,
      SettingEffect::kHistory},
     {"NRPass4LocalTone", &pass_local_tone[2], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass5LocalTone", &pass_local_tone[3], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass6LocalTone", &pass_local_tone[4], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass7LocalTone", &pass_local_tone[5], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass8LocalTone", &pass_local_tone[6], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass9LocalTone", &pass_local_tone[7], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass10LocalTone", &pass_local_tone[8], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass11LocalTone", &pass_local_tone[9], defaults::kLocalTone,
+     SettingEffect::kHistory},
+    {"NRPass12LocalTone", &pass_local_tone[10], defaults::kLocalTone,
      SettingEffect::kHistory}};
 inline constexpr Setting kSetPassStructure[] = {
     {"NRPass2Structure", &pass_local_structure[0], defaults::kLocalStructure,
@@ -19081,6 +19302,22 @@ inline constexpr Setting kSetPassStructure[] = {
     {"NRPass3Structure", &pass_local_structure[1], defaults::kLocalStructure,
      SettingEffect::kHistory},
     {"NRPass4Structure", &pass_local_structure[2], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass5Structure", &pass_local_structure[3], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass6Structure", &pass_local_structure[4], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass7Structure", &pass_local_structure[5], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass8Structure", &pass_local_structure[6], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass9Structure", &pass_local_structure[7], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass10Structure", &pass_local_structure[8], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass11Structure", &pass_local_structure[9], defaults::kLocalStructure,
+     SettingEffect::kHistory},
+    {"NRPass12Structure", &pass_local_structure[10], defaults::kLocalStructure,
      SettingEffect::kHistory}};
 inline constexpr Setting kSetPassSkin[] = {
     {"NRPass2Skin", &pass_skin_structure[0], defaults::kSkinStructure,
@@ -19088,6 +19325,22 @@ inline constexpr Setting kSetPassSkin[] = {
     {"NRPass3Skin", &pass_skin_structure[1], defaults::kSkinStructure,
      SettingEffect::kHistory},
     {"NRPass4Skin", &pass_skin_structure[2], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass5Skin", &pass_skin_structure[3], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass6Skin", &pass_skin_structure[4], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass7Skin", &pass_skin_structure[5], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass8Skin", &pass_skin_structure[6], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass9Skin", &pass_skin_structure[7], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass10Skin", &pass_skin_structure[8], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass11Skin", &pass_skin_structure[9], defaults::kSkinStructure,
+     SettingEffect::kHistory},
+    {"NRPass12Skin", &pass_skin_structure[10], defaults::kSkinStructure,
      SettingEffect::kHistory}};
 inline constexpr Setting kSetPassAutoMask[] = {
     {"NRPass2AutoMask", &pass_auto_mask[0], defaults::kAutoMask,
@@ -19095,6 +19348,22 @@ inline constexpr Setting kSetPassAutoMask[] = {
     {"NRPass3AutoMask", &pass_auto_mask[1], defaults::kAutoMask,
      SettingEffect::kHistory},
     {"NRPass4AutoMask", &pass_auto_mask[2], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass5AutoMask", &pass_auto_mask[3], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass6AutoMask", &pass_auto_mask[4], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass7AutoMask", &pass_auto_mask[5], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass8AutoMask", &pass_auto_mask[6], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass9AutoMask", &pass_auto_mask[7], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass10AutoMask", &pass_auto_mask[8], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass11AutoMask", &pass_auto_mask[9], defaults::kAutoMask,
+     SettingEffect::kHistory},
+    {"NRPass12AutoMask", &pass_auto_mask[10], defaults::kAutoMask,
      SettingEffect::kHistory}};
 inline constexpr Setting kSetPassUiCorrection[] = {
     {"NRPass2UICorrection", &pass_ui_correction[0], defaults::kUiCorrection,
@@ -19102,6 +19371,22 @@ inline constexpr Setting kSetPassUiCorrection[] = {
     {"NRPass3UICorrection", &pass_ui_correction[1], defaults::kUiCorrection,
      SettingEffect::kHistory},
     {"NRPass4UICorrection", &pass_ui_correction[2], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass5UICorrection", &pass_ui_correction[3], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass6UICorrection", &pass_ui_correction[4], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass7UICorrection", &pass_ui_correction[5], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass8UICorrection", &pass_ui_correction[6], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass9UICorrection", &pass_ui_correction[7], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass10UICorrection", &pass_ui_correction[8], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass11UICorrection", &pass_ui_correction[9], defaults::kUiCorrection,
+     SettingEffect::kHistory},
+    {"NRPass12UICorrection", &pass_ui_correction[10], defaults::kUiCorrection,
      SettingEffect::kHistory}};
 
 // The model-steering settings of one stack pass, in panel order: pass 1's
@@ -19114,7 +19399,7 @@ struct ModelSteering {
   const Setting& auto_mask;
   const Setting& ui_correction;
 };
-inline constexpr ModelSteering kModelSteering[kMaxNrPasses] = {
+inline constexpr ModelSteering kModelSteering[kMaxNrChannels] = {
     {kSetStyle, kSetLocalTone, kSetLocalStructure, kSetSkinStructure,
      kSetAutoMask, kSetUiCorrection},
     {kSetPassStyle[0], kSetPassLocalTone[0], kSetPassStructure[0],
@@ -19122,7 +19407,23 @@ inline constexpr ModelSteering kModelSteering[kMaxNrPasses] = {
     {kSetPassStyle[1], kSetPassLocalTone[1], kSetPassStructure[1],
      kSetPassSkin[1], kSetPassAutoMask[1], kSetPassUiCorrection[1]},
     {kSetPassStyle[2], kSetPassLocalTone[2], kSetPassStructure[2],
-     kSetPassSkin[2], kSetPassAutoMask[2], kSetPassUiCorrection[2]}};
+     kSetPassSkin[2], kSetPassAutoMask[2], kSetPassUiCorrection[2]},
+    {kSetPassStyle[3], kSetPassLocalTone[3], kSetPassStructure[3],
+     kSetPassSkin[3], kSetPassAutoMask[3], kSetPassUiCorrection[3]},
+    {kSetPassStyle[4], kSetPassLocalTone[4], kSetPassStructure[4],
+     kSetPassSkin[4], kSetPassAutoMask[4], kSetPassUiCorrection[4]},
+    {kSetPassStyle[5], kSetPassLocalTone[5], kSetPassStructure[5],
+     kSetPassSkin[5], kSetPassAutoMask[5], kSetPassUiCorrection[5]},
+    {kSetPassStyle[6], kSetPassLocalTone[6], kSetPassStructure[6],
+     kSetPassSkin[6], kSetPassAutoMask[6], kSetPassUiCorrection[6]},
+    {kSetPassStyle[7], kSetPassLocalTone[7], kSetPassStructure[7],
+     kSetPassSkin[7], kSetPassAutoMask[7], kSetPassUiCorrection[7]},
+    {kSetPassStyle[8], kSetPassLocalTone[8], kSetPassStructure[8],
+     kSetPassSkin[8], kSetPassAutoMask[8], kSetPassUiCorrection[8]},
+    {kSetPassStyle[9], kSetPassLocalTone[9], kSetPassStructure[9],
+     kSetPassSkin[9], kSetPassAutoMask[9], kSetPassUiCorrection[9]},
+    {kSetPassStyle[10], kSetPassLocalTone[10], kSetPassStructure[10],
+     kSetPassSkin[10], kSetPassAutoMask[10], kSetPassUiCorrection[10]}};
 
 inline constexpr Setting kSetToggleKey{
     "NRToggleKey", &toggle_hotkey, defaults::kToggleHotkey, SettingEffect::kNone};
@@ -19296,7 +19597,8 @@ inline constexpr Setting kSetChainedHistory{
 // The sections, as the modern layout groups them.
 using SettingGroup = std::span<const Setting* const>;
 inline constexpr const Setting* kCoreSettings[] = {&kSetEnabled};
-inline constexpr const Setting* kStrengthSettings[] = {&kSetIntensity};
+inline constexpr const Setting* kStrengthSettings[] = {
+    &kSetIntensity, &kSetTransferStrength, &kSetColorStrength};
 inline constexpr const Setting* kLookSettings[] = {
     &kSetPreset,         &kSetStyle,         &kSetLocalTone,
     &kSetLocalStructure, &kSetSkinStructure, &kSetSkinIndependent,
@@ -19316,22 +19618,53 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // point lit "Reset performance" on a section whose rows were all stock, and
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
-    &kSetHookPoint,    &kSetPresentGuides,       &kSetPresentEncoding,
+    &kSetRenderPasses, &kSetUpscaledPasses, &kSetPresentPasses,
+    &kSetPresentGuides, &kSetPresentEncoding,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentFrames, &kSetPresentFgSource};
 inline constexpr const Setting* kPerformanceSettings[] = {
     &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample};
 inline constexpr const Setting* kStackingSettings[] = {
-    &kSetStackPasses,     &kSetPassIntensity[0], &kSetPassIntensity[1],
-    &kSetPassIntensity[2], &kSetPassTransfer[0], &kSetPassTransfer[1],
-    &kSetPassTransfer[2], &kSetPassColor[0],     &kSetPassColor[1],
-    &kSetPassColor[2],    &kSetPassFollow[0],    &kSetPassFollow[1],
-    &kSetPassFollow[2],   &kSetPassStyle[0],     &kSetPassStyle[1],
-    &kSetPassStyle[2],    &kSetPassLocalTone[0], &kSetPassLocalTone[1],
-    &kSetPassLocalTone[2], &kSetPassStructure[0], &kSetPassStructure[1],
-    &kSetPassStructure[2], &kSetPassSkin[0],      &kSetPassSkin[1],
-    &kSetPassSkin[2],     &kSetPassAutoMask[0],  &kSetPassAutoMask[1],
-    &kSetPassAutoMask[2], &kSetPassUiCorrection[0], &kSetPassUiCorrection[1],
-    &kSetPassUiCorrection[2]};
+    &kSetPassIntensity[0], &kSetPassIntensity[1], &kSetPassIntensity[2],
+    &kSetPassIntensity[3], &kSetPassIntensity[4], &kSetPassIntensity[5],
+    &kSetPassIntensity[6], &kSetPassIntensity[7], &kSetPassIntensity[8],
+    &kSetPassIntensity[9], &kSetPassIntensity[10],
+    &kSetPassTransfer[0], &kSetPassTransfer[1], &kSetPassTransfer[2],
+    &kSetPassTransfer[3], &kSetPassTransfer[4], &kSetPassTransfer[5],
+    &kSetPassTransfer[6], &kSetPassTransfer[7], &kSetPassTransfer[8],
+    &kSetPassTransfer[9], &kSetPassTransfer[10],
+    &kSetPassColor[0], &kSetPassColor[1], &kSetPassColor[2],
+    &kSetPassColor[3], &kSetPassColor[4], &kSetPassColor[5],
+    &kSetPassColor[6], &kSetPassColor[7], &kSetPassColor[8],
+    &kSetPassColor[9], &kSetPassColor[10],
+    &kSetPassFollow[0], &kSetPassFollow[1], &kSetPassFollow[2],
+    &kSetPassFollow[3], &kSetPassFollow[4], &kSetPassFollow[5],
+    &kSetPassFollow[6], &kSetPassFollow[7], &kSetPassFollow[8],
+    &kSetPassFollow[9], &kSetPassFollow[10],
+    &kSetPassStyle[0], &kSetPassStyle[1], &kSetPassStyle[2],
+    &kSetPassStyle[3], &kSetPassStyle[4], &kSetPassStyle[5],
+    &kSetPassStyle[6], &kSetPassStyle[7], &kSetPassStyle[8],
+    &kSetPassStyle[9], &kSetPassStyle[10],
+    &kSetPassLocalTone[0], &kSetPassLocalTone[1], &kSetPassLocalTone[2],
+    &kSetPassLocalTone[3], &kSetPassLocalTone[4], &kSetPassLocalTone[5],
+    &kSetPassLocalTone[6], &kSetPassLocalTone[7], &kSetPassLocalTone[8],
+    &kSetPassLocalTone[9], &kSetPassLocalTone[10],
+    &kSetPassStructure[0], &kSetPassStructure[1], &kSetPassStructure[2],
+    &kSetPassStructure[3], &kSetPassStructure[4], &kSetPassStructure[5],
+    &kSetPassStructure[6], &kSetPassStructure[7], &kSetPassStructure[8],
+    &kSetPassStructure[9], &kSetPassStructure[10],
+    &kSetPassSkin[0], &kSetPassSkin[1], &kSetPassSkin[2],
+    &kSetPassSkin[3], &kSetPassSkin[4], &kSetPassSkin[5],
+    &kSetPassSkin[6], &kSetPassSkin[7], &kSetPassSkin[8],
+    &kSetPassSkin[9], &kSetPassSkin[10],
+    &kSetPassAutoMask[0], &kSetPassAutoMask[1], &kSetPassAutoMask[2],
+    &kSetPassAutoMask[3], &kSetPassAutoMask[4], &kSetPassAutoMask[5],
+    &kSetPassAutoMask[6], &kSetPassAutoMask[7], &kSetPassAutoMask[8],
+    &kSetPassAutoMask[9], &kSetPassAutoMask[10],
+    &kSetPassUiCorrection[0], &kSetPassUiCorrection[1], &kSetPassUiCorrection[2],
+    &kSetPassUiCorrection[3], &kSetPassUiCorrection[4], &kSetPassUiCorrection[5],
+    &kSetPassUiCorrection[6], &kSetPassUiCorrection[7], &kSetPassUiCorrection[8],
+    &kSetPassUiCorrection[9], &kSetPassUiCorrection[10]};
+static_assert(std::size(kStackingSettings) == (kMaxNrChannels - 1) * 10);
 inline constexpr const Setting* kHotkeySettings[] = {
     &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
@@ -19341,8 +19674,8 @@ inline constexpr const Setting* kDiagnosticsSettings[] = {&kSetGpuTimers, &kSetC
 inline constexpr const Setting* kFixesSettings[] = {
     &kSetCodecMode,       &kSetProxyAnchor,      &kSetSourceEncoding,
     &kSetLinearUnitNits,  &kSetSourcePrimaries,  &kSetPqCalibration,
-    &kSetDiffuseWhite,    &kSetPaperWhiteScale,  &kSetTransferStrength,
-    &kSetColorStrength,   &kSetChromaClamp,      &kSetTransferMode,
+    &kSetDiffuseWhite,    &kSetPaperWhiteScale,
+    &kSetChromaClamp,     &kSetTransferMode,
     &kSetStyleHighlightGuard, &kSetDisplayPedestal, &kSetNeuralFloorGuard,
     &kSetFeedMode,        &kSetNormGovernor,     &kSetNormAttack,
     &kSetNormRelease,     &kSetNormCutAware,     &kSetNormSlew,
@@ -19656,12 +19989,10 @@ inline void DrawSectionNrCore(const ui::PanelText& text) {
     }
   }
 
-  // Overall Intensity is primary (v5.3 UI policy): master strength of the
-  // neural pass belongs next to the enable switch, not under styling.
-  ImGui::BeginDisabled(ui_defaults_view);
-  SliderSetting(text, kSetIntensity, text.intensity, 0.f, 2.f, "%.2f",
-                ui::text::kIntensityTip);
-  ImGui::EndDisabled();
+  if (!text.modern) {
+    SliderSetting(text, kSetIntensity, text.intensity, 0.f, 2.f, "%.2f",
+                  ui::text::kIntensityTip);
+  }
 }
 
 // The model's steering rows of one stack pass (PLAN_NR_LOOK_V71.md 3 G):
@@ -19768,7 +20099,6 @@ inline void DrawLookGateHint(const ui::PanelText& text) {
 }
 
 inline void DrawSectionLookResult(const ui::PanelText& text) {
-  if (text.modern) ui::SubCaption(ui::text::kLookResult);
   constexpr const char* kDetailStabilityModes[] = {"Auto (recommended)", "Off", "Always"};
   ChoiceSetting(
       text, kSetDetailStability, "Detail stability", kDetailStabilityModes,
@@ -19778,6 +20108,7 @@ inline void DrawSectionLookResult(const ui::PanelText& text) {
       " frames, following the game's motion vectors.  Auto does it when"
       " Neural Rendering runs after the upscaler, the default; Always also"
       " before it.  Stabilize, when on, replaces it.");
+  if (text.modern) ui::SubCaption(ui::text::kLookResult);
   ToggleSetting(
       text, kSetLookMode, "Adjust NR's look",
       "Reshapes what Neural Rendering returned, live: how far it brightens,"
@@ -19932,48 +20263,34 @@ inline const char* TransferStrengthTip(const ui::PanelText& text) {
 // draws at the top of both layouts (rc3), not inside Performance where the
 // owner could not find it.  Both layout roots call it directly.
 inline void DrawSectionHookPoint(const ui::PanelText& text) {
-  // NR insertion point.  Upscaled (default): NR runs on the game's finished
-  // DLSS output at display resolution - correct whenever the game feeds DLSS
-  // a display-res color.  Render (pre-SR): NR runs on the game's DLSS INPUT
-  // color at render resolution against the game's own depth/motion guides,
-  // so color and guides share a resolution by construction; the game's DLSS
-  // then upscales an already-enhanced image.  For render-resolution DLSS
-  // titles (e.g. KCD2: 1440p color in, 4K out, 1440p guides) pre-SR is the
-  // in-spec arrangement; the after path is out of contract there.  Present:
-  // NR runs on the swapchain's back buffer at the present event, after the
-  // game's own post-processing and UI and before ReShade's effects and
-  // overlay (present_path.hpp).
-  constexpr const char* kHookPoints[] = {"Upscaled", "Render", "Present"};
-  ChoiceSetting(
-      text, kSetHookPoint, text.hook_point, kHookPoints,
-      "Where Neural Rendering runs.  Upscaled: on the game's DLSS output."
-      "  Render: on the game's image before DLSS upscales it, against the"
-      " game's own depth and motion (Ray Reconstruction keeps Upscaled: its"
-      " input is still noisy).  Present: on the finished frame the game"
-      " presents, after its own post-processing and HUD, before ReShade's"
-      " effects.");
-  // A hook point this session cannot run keeps NR on the Upscaled one
-  // (PreSrTakes, PresentHookServes, PresentTakesEvaluate).  Through v8.0.2
-  // only Raw details and the log said so: the choice looked applied.
-  const uint32_t chosen = hook_point.load();
-  const char* const fallback =
-      chosen == kHookRender && logged_pre_sr_rr.load() ? ui::text::kHookRenderRr
-      : chosen == kHookPresent && vulkan_present_seen.load(std::memory_order_relaxed)
-          ? ui::text::kHookPresentVulkan
-      : chosen == kHookPresent && D3D11OnlySession() && !Dx11NativeRoute()
-          ? ui::text::kHookPresentDx11Foreign
-      : chosen == kHookPresent
-              && (present_unusable.load(std::memory_order_relaxed)
-                  || present_prefg_upscaled_active.load(std::memory_order_relaxed))
-          ? ui::text::kHookPresentUnusable
-          : nullptr;
-  if (fallback != nullptr) {
-    if (text.modern) ui::RowLabel("");
-    ImGui::PushTextWrapPos(0.f);
-    ImGui::TextColored(ui::tokens::kWarn, "%s", text.Tr(fallback));
-    ImGui::PopTextWrapPos();
+  if (text.modern) ui::SubCaption(text.hook_point);
+  else ImGui::TextUnformatted(text.hook_point);
+  constexpr const char* kCounts[] = {"0", "1", "2", "3", "4"};
+  constexpr const Setting* kCountsSettings[] = {
+      &kSetRenderPasses, &kSetUpscaledPasses, &kSetPresentPasses};
+  constexpr const char* kLabels[] = {"Render layers", "Upscaled layers", "Present layers"};
+  constexpr const char* kCountTip =
+      "Choose 0 to 4 layers for each stage. Channels run in Render, Upscaled,"
+      " Present order, up to 12 in total. All zero bypasses Neural Rendering.";
+  for (size_t i = 0; i < std::size(kCountsSettings); ++i) {
+    const Setting& setting = *kCountsSettings[i];
+    ImGui::PushID(setting.key);
+    if (text.modern) ui::RowLabel(kLabels[i], kCountTip);
+    else ImGui::TextUnformatted(text.Tr(kLabels[i]));
+    const int count = static_cast<int>(setting.Get());
+    const int clicked = ui::Segmented("##count", kCounts, 5, count, kCountTip, false);
+    if (clicked >= 0 && clicked != count) setting.Commit(static_cast<float>(clicked));
+    if (setting.Modified()
+        && ui::ResetButton("reset", kCounts[static_cast<size_t>(setting.fallback)])) {
+      setting.Commit(setting.fallback);
+    }
+    ImGui::PopID();
   }
-  if (chosen == kHookPresent) {
+  if (text.modern) ui::RowLabel("Total layers");
+  else ImGui::TextUnformatted(text.Tr("Total layers"));
+  ImGui::Text("%u / 12", stages::Snapshot().Total());
+  if (text.modern) ui::RowLabel("");
+  {
     constexpr const char* kPresentGuideModes[] = {"Optional", "Required", "Never"};
     ChoiceSetting(
         text, kSetPresentGuides, text.Pick("Present Guides", "Depth and motion"),
@@ -20018,83 +20335,10 @@ inline void DrawSectionHookPoint(const ui::PanelText& text) {
 }
 
 inline void DrawSectionStackingResolution(const ui::PanelText& text) {
-  // NR stacking (v5.0.1): chained feature-18 passes.  Pass 1 IS the global
-  // sliders above (and the existing config keys) and carries the model's
-  // temporal history.  Passes 2..kMaxNrPasses are reset on every frame -
-  // stateless within-frame refinement passes - so stacking strengthens the
-  // per-frame effect without cross-frame accumulation.  Their strength
-  // controls appear below as the count is raised.
+  // Global channels are ordered by stage; channel 1 is always shown above.
   ImGui::BeginDisabled(ui_defaults_view);
-  // ImGui::Combo's current item is a 0-based index into the labels while
-  // stack_passes is the 1-based pass count the labels name; convert in both
-  // directions or the preview shows the label one row below the real state
-  // (selecting "1 (single pass)" displays "2 passes").
-  int ui_passes = static_cast<int>(stack_passes.load()) - 1;
-  constexpr const char* kPassCounts[] = {
-      "1 (single pass)", "2 passes", "3 passes", "4 passes"};  // i18n: skip (Developer view)
-  constexpr const char* kPassSegments[] = {"1", "2", "3", "4"};
-  // Every pass keeps its own history by default (kChainedHistory); through
-  // rc6 this tip said passes 2+ were stateless, the pre-v5.0.1 behaviour.
-  const char* const passes_tip = text.Pick(
-      "Every pass keeps its own temporal history by default (Chained temporal"
-      " history); each extra pass costs one more NR evaluate.",
-      "Runs Neural Rendering again on its own result: a stronger effect, and"
-      " each extra pass costs the GPU time of one more pass.  Every pass keeps"
-      " its own history (Chained history, under Fixes).");
-  bool passes_changed = false;
-  if (text.modern) {
-    ui::RowLabel(text.stack_passes, passes_tip);
-    const int clicked = ui::Segmented("##passes", kPassSegments,
-                                      static_cast<int>(kMaxNrPasses), ui_passes, passes_tip);
-    passes_changed = clicked >= 0 && clicked != ui_passes;
-    if (passes_changed) ui_passes = clicked;
-  } else {
-    ImGui::TextUnformatted("NR stacking");  // i18n: skip (Developer view)
-    passes_changed = ImGui::Combo(
-        text.stack_passes,
-        &ui_passes,
-        kPassCounts,
-        static_cast<int>(kMaxNrPasses));
-    ui::ItemTooltip("%s", passes_tip);
-  }
-  if (passes_changed) {
-    kSetStackPasses.Commit(static_cast<float>(
-        std::clamp(ui_passes + 1, 1, static_cast<int>(kMaxNrPasses))));
-  }
-  if (text.modern && kSetStackPasses.Modified()
-      && ui::ResetButton("passes_reset", kPassSegments[0])) {
-    kSetStackPasses.Commit(kSetStackPasses.fallback);
-  }
-  // Stacking spends one more NR pass per extra pass on every game frame;
-  // with frame generation that competes with its budget (field reports: MFG
-  // fell from 3x/4x to 2x, worst case a device hang).  Frame generation is
-  // a DLSS-G feature the game created, or the Present path's cadence rule.
-  // Beside the control since v8.0.3; through v8.0.2 it sat in Raw details.
-  if (stack_passes.load() > 1) {
-    bool frame_gen = present_fg_multiplier.load(std::memory_order_relaxed) > 1;
-    if (!frame_gen) {
-      RuntimeLock lock(runtime_mutex);
-      for (const auto& [_, created_id] : created_feature_ids) {
-        if (created_id == NVSDK_NGX_Feature_FrameGeneration) frame_gen = true;
-      }
-    }
-    if (frame_gen) {
-      if (text.modern) ui::RowLabel("");
-      ImGui::PushTextWrapPos(0.f);
-      ImGui::TextColored(ui::tokens::kWarn, "%s", text.Tr(ui::text::kStackFrameGenWarning));
-      ImGui::PopTextWrapPos();
-    }
-  }
-  if (!text.modern && stack_passes.load() > 1) {
-    ImGui::TextDisabled(
-        "%s",  // i18n: skip (Developer view)
-        chained_temporal_history.load()
-            ? "Every pass keeps its own temporal history (Chained temporal history)."  // i18n: skip (Developer view)
-            : "Pass 1 keeps temporal history; passes 2+ are reset every frame"  // i18n: skip (Developer view)
-              " (stateless refinement - no accumulation).");
-  }
-  for (uint32_t pass = 1; pass < stack_passes.load() && pass < kMaxNrPasses;
-       ++pass) {
+  const uint32_t channels = stages::Snapshot().Total();
+  for (uint32_t pass = 1; pass < channels && pass < kMaxNrChannels; ++pass) {
     ImGui::PushID(static_cast<int>(pass));
     char caption[64];
     std::snprintf(caption, sizeof(caption), text.Tr(text.Pick("Stack pass %u", "Pass %u")),
@@ -20118,7 +20362,9 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
         text, kSetPassFollow[pass - 1], "Same as pass 1",
         "This pass steers the model with pass 1's Look settings.  Off gives it"
         " its own, below.");
-    if (!pass_follow[pass - 1].load()) DrawModelSteering(text, pass);
+    ImGui::BeginDisabled(pass_follow[pass - 1].load());
+    DrawModelSteering(text, pass);
+    ImGui::EndDisabled();
     ImGui::PopID();
   }
   ImGui::EndDisabled();
@@ -20194,16 +20440,18 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
       " sample the nearest SDR pixel for NR.  Edge-aware (area input)"
       " averages SDR pixels before NR; this can change NR's look.  Classic shows NR's own"
       " lower-resolution pixels, which look blocky.");
-  if (last_input_width.load() != 0) {
-    if (text.modern) {
-      ui::RowLabel("Working at");
+  if (text.modern) {
+    ui::RowLabel("Working at");
+    if (last_input_width.load() != 0) {
       ImGui::Text("%ux%u", last_input_width.load(), last_input_height.load());
     } else {
-      ImGui::Text(
-          "Applied NR working resolution: %ux%u",  // i18n: skip (Developer view)
-          last_input_width.load(),
-          last_input_height.load());
+      ImGui::TextDisabled("-");
     }
+  } else if (last_input_width.load() != 0) {
+    ImGui::Text(
+        "Applied NR working resolution: %ux%u",  // i18n: skip (Developer view)
+        last_input_width.load(),
+        last_input_height.load());
   }
 
   // The workset pool budget is automatic (kDefaultMaxWorksets, ini-only
@@ -20352,17 +20600,16 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
       " removes it in every HDR game, as releases up to rc7 did.  Smooth Auto"
       " keeps Auto's source policy and gradually fades restoration at the"
       " edge of the near-black range, avoiding an abrupt boundary.");
-  // While the evaluated frame skips the removal or is SDR, HDR Transfer
-  // Strength has nothing to scale: greyed out with the reason as its
-  // tooltip, the value still shown.
-  ImGui::BeginDisabled(transfer_strength_inert.load(std::memory_order_relaxed) != 0u);
-  SliderSetting(
-      text, kSetTransferStrength, text.Pick("HDR Transfer Strength", "HDR transfer"),
-      0.f, 1.f, "%.2f", TransferStrengthTip(text));
-  ImGui::EndDisabled();
-  SliderSetting(
-      text, kSetColorStrength, text.Pick("Color Strength", "Color"), 0.f, 1.f, "%.2f",
-      text.modern ? ui::text::kColorTip : nullptr);
+  // Modern layout draws these with channel 1; classic keeps them here.
+  if (!text.modern) {
+    ImGui::BeginDisabled(transfer_strength_inert.load(std::memory_order_relaxed) != 0u);
+    SliderSetting(
+        text, kSetTransferStrength, text.Pick("HDR Transfer Strength", "HDR transfer"),
+        0.f, 1.f, "%.2f", TransferStrengthTip(text));
+    ImGui::EndDisabled();
+    SliderSetting(
+        text, kSetColorStrength, text.Pick("Color Strength", "Color"), 0.f, 1.f, "%.2f", nullptr);
+  }
   // v9 Phase 6 transfer bounds (see defaults).  Both steer the resolve's
   // math, so a change resets the temporal history like the other codec
   // knobs.
@@ -20565,7 +20812,7 @@ inline void DrawSectionDiagnosticsRaw() {
         " output; UI remains downstream.");
   }
   ImGui::Text("Working resolution: %s", res_text.c_str());
-  ImGui::Text("Stack passes: %u", stack_passes.load());
+  ImGui::Text("Total layers: %u", stages::Snapshot().Total());
   ImGui::Text("NR worksets: %u", workset_count);
   ImGui::TextUnformatted("Skipped because:");
   DrawSkippedReasons(false);
@@ -21074,7 +21321,9 @@ inline std::string BuildSupportReport() {
          << "\n"
          << "settings: NeuralUplift=" << enabled.load()
          << " NRIntensity=" << intensity.load()
-         << " NRPasses=" << stack_passes.load()
+         << " NRRenderPasses=" << stages::Snapshot().Count(stages::Point::Render)
+         << " NRUpscaledPasses=" << stages::Snapshot().Count(stages::Point::Upscaled)
+         << " NRPresentPasses=" << stages::Snapshot().Count(stages::Point::Present)
          << " NRPreUpscale=" << nr_before_upscale.load()
          << " NRCodecMode=" << codec_mode.load()
          << " NRFollowInputRes=" << nr_follow_input_res.load()
@@ -21395,29 +21644,30 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     ImGui::TextDisabled(ui::Tr(ui::text::kCustomResolution), scale * 100.f);
   }
 
-  // A section's reset link is hidden in the Defaults view: the look is
-  // stock then, and the player's own values come back with Mine.
   if (ui::SectionCaption(
           ui::text::kLook, ui::text::kResetLook,
-          !ui_defaults_view && AnyModified({kLookSettings, kLookResultSettings}))) {
-    ResetSettings({kLookSettings, kLookResultSettings});
+          !ui_defaults_view && AnyModified({kStrengthSettings, kLookSettings,
+                                            kStackingSettings, kLookResultSettings}))) {
+    ResetSettings({kStrengthSettings, kLookSettings, kStackingSettings, kLookResultSettings});
   }
   ImGui::BeginDisabled(ui_defaults_view);
+  char first_channel[64];
+  std::snprintf(first_channel, sizeof(first_channel), text.Tr("Pass %u"), 1u);
+  ui::SubCaption(first_channel);
+  SliderSetting(text, kSetIntensity, text.intensity, 0.f, 2.f, "%.2f", ui::text::kIntensityTip);
+  ImGui::BeginDisabled(transfer_strength_inert.load(std::memory_order_relaxed) != 0u);
+  SliderSetting(text, kSetTransferStrength, "HDR transfer", 0.f, 1.f, "%.2f", TransferStrengthTip(text));
+  ImGui::EndDisabled();
+  SliderSetting(text, kSetColorStrength, "Color", 0.f, 1.f, "%.2f", ui::text::kColorTip);
   DrawSectionModelStyling(text);
-  ui::SectionGap();
+  ImGui::EndDisabled();
+  DrawSectionStackingResolution(text);
+  ImGui::BeginDisabled(ui_defaults_view);
   DrawSectionLookResult(text);
   ImGui::EndDisabled();
   ui::SectionGap();
 
   bool reset = false;
-  if (ui::SectionHeader(
-          ui::text::kPerformance, ui::text::kPerformanceHint, ui::text::kResetPerformance,
-          !ui_defaults_view && AnyModified({kPerformanceSettings, kStackingSettings}),
-          &reset)) {
-    DrawSectionStackingResolution(text);
-  }
-  if (reset) ResetSettings({kPerformanceSettings, kStackingSettings});
-
   char hotkeys[128];
   std::snprintf(hotkeys, sizeof(hotkeys), ui::Tr(ui::text::kHotkeysHint),
                 VirtualKeyName(toggle_hotkey.load()).c_str(),
@@ -21468,138 +21718,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
   ui::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x
                      + ImGui::CalcTextSize(ui::Tr(ui::text::kDeveloperView)).x);
   DrawSectionLayoutToggle();
-}
-
-// ---- Faster (rc11): NR's cheaper settings, one click each ------------------
-// A player measured 57 fps with another NR add-on and 38 with this one, and
-// the difference was where and at what size NR ran: settings they could not
-// see the price of.  The status card now states the price (FormatNrCost), and
-// these put the cheaper settings one click away.
-
-// Where NR runs and at what size: the settings a Faster option moves.
-struct NrPlacement {
-  uint32_t hook = kHookUpscaled;  // NRHookPoint
-  bool follow = false;  // NRFollowInputRes (Match game)
-  float scale = 1.f;    // NRResolutionScale
-};
-
-// NR's working pixels at a placement, from the last evaluate's sizes
-// (ComputeNrWorkingResolution's rule): the render resolution before
-// upscaling or under Match game, the DLSS output after it, times the scale
-// squared.  `now_pre`: the path that last ran, whose reference last_output_*
-// is.  0 while a size is unknown (the render share needs one evaluate after
-// upscaling).
-inline double NrWorkingPixels(const NrPlacement& at, bool now_pre) {
-  const double reference = static_cast<double>(last_output_width.load(std::memory_order_relaxed))
-                           * last_output_height.load(std::memory_order_relaxed);
-  const double share = dlss_render_share.load(std::memory_order_relaxed);
-  const double render = now_pre ? reference : reference * share;
-  const double output = now_pre ? (share > 0.0 ? reference / share : 0.0) : reference;
-  const double scale = std::clamp(at.scale, 0.33f, 1.f);
-  return at.follow ? render : (at.hook == kHookRender ? render : output) * scale * scale;
-}
-
-// NR's GPU time at another working size, scaled from the measured time by a
-// fixed part plus a per-pixel part fitted to NR 310.8 at one pass on an RTX
-// 5090: 7.71-7.82 ms at 3840x2160 and 2.84 ms at 1920x1080 give 1.20 ms +
-// 0.79 ms per million pixels.  The ratio carries it to other GPUs and pass
-// counts.  On the same GPU it models pre-SR from 2560x1440 at 4.1 ms (the
-// frame moved 3.9 ms) and 50 % at 4K at 2.8 ms (3.02 measured, the
-// upsampling included): an estimate, and the panel says so.
-inline float EstimateNrMs(float measured_ms, double now_pixels, double target_pixels) {
-  constexpr double kFixedMs = 1.20;
-  constexpr double kMsPerPixel = 0.79e-6;
-  return static_cast<float>(measured_ms * (kFixedMs + kMsPerPixel * target_pixels)
-                            / (kFixedMs + kMsPerPixel * now_pixels));
-}
-
-// A Faster option, or its Undo: the insertion point and the working
-// resolution as the panel's own controls set them, applied at once.
-inline void ApplyNrPlacement(const NrPlacement& to) {
-  if (to.hook != hook_point.load()) kSetHookPoint.Commit(static_cast<float>(to.hook));
-  if (to.follow != nr_follow_input_res.load()
-      || std::abs(to.scale - nr_resolution_scale.load()) >= 0.005f) {
-    nr_follow_input_res = to.follow;
-    nr_resolution_scale = to.scale;
-    CommitResolutionMode(to.follow ? 1 : to.scale < 0.999f ? 2 : 0);
-  }
-}
-
-// The Faster options, under the status card: before upscaling, resolution
-// 50 %, both, each with NR's
-// estimated GPU time per frame after it.  An option is drawn only when it
-// changes something and saves time, and nothing is applied by itself; Undo
-// puts back the settings from before the first click.  Every click is
-// logged.  Overlay thread: published atomics only.
-inline void DrawFasterPresets() {
-  static NrPlacement undo;
-  static bool undo_armed = false;
-  const float gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
-  const NrPlacement now{hook_point.load(), nr_follow_input_res.load(),
-                        nr_resolution_scale.load()};
-  // Ray Reconstruction keeps NR after upscaling (PreSrTakes).
-  const bool pre_possible = !logged_pre_sr_rr.load(std::memory_order_relaxed);
-  const bool now_pre = now.hook == kHookRender && pre_possible;
-  const double now_pixels = NrWorkingPixels(now, now_pre);
-  const NrPlacement options[] = {
-      {kHookRender, now.follow, now.scale}, {now.hook, false, 0.5f}, {kHookRender, false, 0.5f}};
-  static_assert(std::size(options) == std::size(ui::text::kFasterOptions));
-  double drawn[std::size(options)] = {};
-  size_t drawn_count = 0;
-  for (size_t i = 0; i < std::size(options); ++i) {
-    const NrPlacement& to = options[i];
-    if (gpu_ms <= 0.f || now_pixels <= 0.0 || (to.hook == kHookRender && !pre_possible)) continue;
-    const double to_pixels = NrWorkingPixels(to, now_pre);
-    // The same placement, no saving, an unknown size, or the same as an
-    // option already drawn (Both, once one half is set): not an option.
-    if (to_pixels <= 0.0 || to_pixels >= 0.95 * now_pixels
-        || std::any_of(drawn, drawn + drawn_count,
-                       [to_pixels](double pixels) { return std::abs(pixels - to_pixels) < 0.01 * to_pixels; })) {
-      continue;
-    }
-    if (drawn_count == 0) {
-      ImGui::AlignTextToFramePadding();
-      ImGui::TextUnformatted(ui::Tr(ui::text::kFaster));
-    }
-    drawn[drawn_count++] = to_pixels;
-    const float to_ms = EstimateNrMs(gpu_ms, now_pixels, to_pixels);
-    char label[160];
-    std::snprintf(label, sizeof(label), ui::Tr(ui::text::kFasterOptions[i]), to_ms);
-    ui::SameLineIfFits(ImGui::CalcTextSize(label).x + 2.f * ImGui::GetStyle().FramePadding.x);
-    if (ImGui::Button((std::string(label) + "###faster" + std::to_string(i)).c_str())) {
-      if (!undo_armed) {
-        undo = now;
-        undo_armed = true;
-      }
-      char english[160];
-      std::snprintf(english, sizeof(english), ui::text::kFasterOptions[i], to_ms);
-      char line[400];
-      std::snprintf(line, sizeof(line),
-                    "NR Faster option: %s chosen at %.2f ms of NR GPU time per frame (was"  // i18n: skip
-                    " NRHookPoint=%u NRFollowInputRes=%d NRResolutionScale=%.2f); Undo"
-                    " restores NRHookPoint=%u NRFollowInputRes=%d NRResolutionScale=%.2f",
-                    english, gpu_ms, now.hook, now.follow, now.scale, undo.hook, undo.follow,
-                    undo.scale);
-      Log(reshade::log::level::info, line);
-      ApplyNrPlacement(to);
-    }
-    ui::ItemTooltip("%s", ui::Tr(ui::text::kFasterTips[i]));
-  }
-  if (!undo_armed) return;
-  if (drawn_count != 0) {
-    ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr(ui::text::kFasterUndo)).x
-                       + 2.f * ImGui::GetStyle().FramePadding.x);
-  }
-  if (ImGui::Button(ui::Tr(ui::text::kFasterUndo))) {
-    char line[200];
-    std::snprintf(line, sizeof(line),
-                  "NR Faster option undone: NRHookPoint=%u NRFollowInputRes=%d"  // i18n: skip
-                  " NRResolutionScale=%.2f",
-                  undo.hook, undo.follow, undo.scale);
-    Log(reshade::log::level::info, line);
-    ApplyNrPlacement(undo);
-    undo_armed = false;
-  }
 }
 
 // The health ledger's active rows under the status card (rc11), one card
@@ -21656,8 +21774,6 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
       if (card.action == ui::CardAction::kTurnOn) SetNrEnabledFromUi(true);
       if (card.action == ui::CardAction::kOpenDiagnostics) ui_open_diagnostics = true;
     }
-    // The Faster options sit with the cost line.
-    DrawFasterPresets();
     DrawHealthIssues();
     DrawIssueReport();
     if (classic) {
@@ -22003,9 +22119,9 @@ inline void ReadIniRawValues() {
   };
   for (const SettingGroup& section : kSettingSections) {
     for (const Setting* setting : section) {
-      check(setting->key, setting->f != nullptr   ? IniKind::kFloat
-                          : setting->u != nullptr ? IniKind::kUint
-                                                  : IniKind::kBool);
+      check(setting->key, setting->f != nullptr ? IniKind::kFloat
+                          : setting->u != nullptr || setting->stage >= 0 ? IniKind::kUint
+                                                                        : IniKind::kBool);
     }
   }
   for (const Key& extra : kExtraKeys) check(extra.key, extra.kind);
@@ -22119,8 +22235,26 @@ inline void LoadConfiguration() {
   uint32_t saved_screenshot_key = defaults::kScreenshotHotkey;
   uint32_t saved_worksets = kDefaultMaxWorksets;
   uint32_t saved_passes = defaults::kStackPasses;
-  float saved_pass_values[kMaxNrPasses - 1][3] = {};
-  for (uint32_t pass = 0; pass < kMaxNrPasses - 1; ++pass) {
+  uint32_t saved_render_passes = 0;
+  uint32_t saved_upscaled_passes = 0;
+  uint32_t saved_present_passes = 0;
+  // Test key presence separately from numeric parsing: even a malformed new
+  // key selects the new schema and must not revive the legacy hook/count.
+  size_t stage_value_size = 0;
+  const bool has_render_passes = reshade::get_config_value(
+      nullptr, kConfigSection, "NRRenderPasses", nullptr, &stage_value_size);
+  stage_value_size = 0;
+  const bool has_upscaled_passes = reshade::get_config_value(
+      nullptr, kConfigSection, "NRUpscaledPasses", nullptr, &stage_value_size);
+  stage_value_size = 0;
+  const bool has_present_passes = reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentPasses", nullptr, &stage_value_size);
+  reshade::get_config_value(nullptr, kConfigSection, "NRRenderPasses", saved_render_passes);
+  reshade::get_config_value(nullptr, kConfigSection, "NRUpscaledPasses", saved_upscaled_passes);
+  reshade::get_config_value(nullptr, kConfigSection, "NRPresentPasses", saved_present_passes);
+  const bool migrate_stage_plan = !has_render_passes && !has_upscaled_passes && !has_present_passes;
+  float saved_pass_values[kMaxNrChannels - 1][3] = {};
+  for (uint32_t pass = 0; pass < kMaxNrChannels - 1; ++pass) {
     saved_pass_values[pass][0] = defaults::kPassStrength;
     saved_pass_values[pass][1] = defaults::kPassStrength;
     saved_pass_values[pass][2] = defaults::kPassStrength;
@@ -22145,18 +22279,19 @@ inline void LoadConfiguration() {
     float skin = defaults::kSkinStructure;
     bool auto_mask = defaults::kAutoMask;
     bool ui_correction = defaults::kUiCorrection;
-  } saved_steering[kMaxNrPasses - 1];
+  } saved_steering[kMaxNrChannels - 1];
 
   // Reads are unconditional (targeted migration, not reset): presence of the
   // first-party keys drives the migration decisions below.
   const bool has_stored_uplift = reshade::get_config_value(
       nullptr, kConfigSection, "NeuralUplift", saved_enabled);
-  reshade::get_config_value(
-      nullptr, kConfigSection, "NRPreUpscale", saved_pre_upscale);
-  // NRHookPoint replaces NRPreUpscale; a config without it migrates from the
-  // older key, which stays readable (and is no longer written).
-  uint32_t saved_hook_point = saved_pre_upscale ? kHookRender : defaults::kHookPoint;
-  reshade::get_config_value(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
+  uint32_t saved_hook_point = defaults::kHookPoint;
+  if (migrate_stage_plan) {
+    reshade::get_config_value(nullptr, kConfigSection, "NRPreUpscale", saved_pre_upscale);
+    saved_hook_point = saved_pre_upscale ? kHookRender : defaults::kHookPoint;
+    reshade::get_config_value(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
+    reshade::get_config_value(nullptr, kConfigSection, "NRPasses", saved_passes);
+  }
   reshade::get_config_value(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
   reshade::get_config_value(
@@ -22287,11 +22422,8 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRShutdownQuiesce", saved_shutdown_quiesce);
   shutdown_quiesce_enabled.store(
       saved_shutdown_quiesce, std::memory_order_relaxed);
-  // v5 stacking + NR resolution.
-  uint32_t saved_passes_read = saved_passes;
-  reshade::get_config_value(nullptr, kConfigSection, "NRPasses", saved_passes_read);
-  saved_passes = saved_passes_read;
-  for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
+  // Global channel parameters and NR resolution.
+  for (uint32_t pass = 1; pass < kMaxNrChannels; ++pass) {
     const std::string prefix = "NRPass" + std::to_string(pass + 1);
     reshade::get_config_value(
         nullptr, kConfigSection, (prefix + "Intensity").c_str(),
@@ -22652,10 +22784,31 @@ inline void LoadConfiguration() {
       SanitizeEnumKey(saved_disable_release, kDefaultDisableRelease, 0u, 1u,
                       "NRDisableRelease"),
       std::memory_order_relaxed);
-  stack_passes = SanitizeEnumKey(
-      saved_passes, defaults::kStackPasses, 1u, kMaxNrPasses, "NRPasses");
+  stages::Plan saved_plan{0};
+  if (migrate_stage_plan) {
+    const uint32_t legacy_hook = SanitizeEnumKey(
+        saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
+    const uint32_t legacy_count = SanitizeEnumKey(
+        saved_passes, defaults::kStackPasses, 1u, stages::kPerStage, "NRPasses");
+    const stages::Point point = legacy_hook == kHookRender ? stages::Point::Render
+        : legacy_hook == kHookPresent ? stages::Point::Present : stages::Point::Upscaled;
+    saved_plan = saved_plan.With(point, legacy_count);
+  } else {
+    // A partially specified new plan leaves missing stages off. Legacy keys
+    // never override it, including the explicit 0 + 0 + 0 bypass plan.
+    saved_plan = saved_plan
+        .With(stages::Point::Render, SanitizeEnumKey(
+            saved_render_passes, 0u, 0u, stages::kPerStage, "NRRenderPasses"))
+        .With(stages::Point::Upscaled, SanitizeEnumKey(
+            saved_upscaled_passes, 0u, 0u, stages::kPerStage, "NRUpscaledPasses"))
+        .With(stages::Point::Present, SanitizeEnumKey(
+            saved_present_passes, 0u, 0u, stages::kPerStage, "NRPresentPasses"));
+  }
+  stages::configuration.store(saved_plan.packed, std::memory_order_release);
+  // Persist the complete plan even when the schema version did not change.
+  if (!future_config) kSetRenderPasses.Persist();
   // Each pass's own key, so a clamp names the line the player wrote.
-  for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
+  for (uint32_t pass = 1; pass < kMaxNrChannels; ++pass) {
     pass_intensity[pass - 1] = SanitizeFloatKey(
         saved_pass_values[pass - 1][0], defaults::kPassStrength, 0.f, 2.f,
         kSetPassIntensity[pass - 1].key);
@@ -22736,8 +22889,6 @@ inline void LoadConfiguration() {
   detail_stability = SanitizeEnumKey(
       saved_detail_stability, defaults::kDetailStability, 0u, 2u, "NRDetailStability");
   enabled = saved_enabled;
-  hook_point = SanitizeEnumKey(
-      saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
   present_encoding = SanitizeEnumKey(

@@ -48,17 +48,19 @@ struct EvaluateChain {
   bool prefg_ran = false;
   uint32_t output_count = 0;
   const void* outputs[kMaxOutputs] = {};
+  uint32_t stages[kMaxOutputs] = {};
 
-  bool Injected(const void* output) const noexcept {
+  bool Injected(const void* output, uint32_t stage = 0) const noexcept {
     for (uint32_t i = 0; i < output_count; ++i) {
-      if (outputs[i] == output) return true;
+      if (outputs[i] == output && stages[i] == stage) return true;
     }
     return false;
   }
   // Past the capacity the mark is dropped: the enclosing hook then injects
   // again rather than silently skipping a pass it cannot prove ran.
-  void MarkInjected(const void* output) noexcept {
-    if (depth == 0 || Injected(output) || output_count == kMaxOutputs) return;
+  void MarkInjected(const void* output, uint32_t stage = 0) noexcept {
+    if (depth == 0 || Injected(output, stage) || output_count == kMaxOutputs) return;
+    stages[output_count] = stage;
     outputs[output_count++] = output;
   }
 };

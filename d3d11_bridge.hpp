@@ -1310,6 +1310,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                       const PresentTarget* present = nullptr) {
   using bridge::ResourceKey;
   const bool pre = redirect != nullptr;
+  const stages::Scope stage_scope(pre ? stages::Point::Render
+      : present != nullptr ? stages::Point::Present : stages::Point::Upscaled);
+  if (stages::Count() == 0) return false;
   bool named = false;
   bool delivered = false;
   const auto name = [&named](NrDeclineReason reason) {
@@ -1689,6 +1692,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const BridgeDeviceLock device_lock(context);
     return real();
   };
+  const stages::Scope frame_scope(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;
   const screenshot::EvaluationScope capture_scope;
   // Counted in `seen` from here until this evaluate names its terminal.
@@ -1704,18 +1708,16 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   // frame to run: an NR-off D3D11 session maps nothing (row 23; the
   // e2e11_native control asserts it).  Outside the runtime lock, as the
   // prime requires.
-  if (nr_before_upscale.load() && enabled.load() && !NrYieldsToForeign()
-      && handle != nullptr && parameters != nullptr) {
-    // Before upscaling: the bridge names this evaluate's terminal, and the
-    // game's evaluate reads NR's result through the redirected Color key
-    // until `redirect` goes out of scope - after real() returned.  A game
-    // evaluate that fails after it is not counted a second time.
-    PrimeNgxLoaderSymbols(nullptr);  // D3D11 route: no D3D12 device to derive identity from
-    bridge::ScopedD3D11Redirect redirect;
-    RunBridge(context, handle, parameters, &redirect);
+  const NVSDK_NGX_Result result = [&] {
+    if (nr_before_upscale.load() && enabled.load() && !NrYieldsToForeign()
+        && handle != nullptr && parameters != nullptr) {
+      PrimeNgxLoaderSymbols(nullptr);
+      bridge::ScopedD3D11Redirect redirect;
+      RunBridge(context, handle, parameters, &redirect);
+      return call_real();
+    }
     return call_real();
-  }
-  const NVSDK_NGX_Result result = call_real();
+  }();
   if (NVSDK_NGX_FAILED(result)) {
     CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
     return result;
@@ -1748,9 +1750,9 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
       GuardHook([&] { CapturePresentGuides11(context, handle, parameters); });
       CountNrDecline(NrDeclineReason::kPresentHook);
-      return result;
     }
   }
+  if (stages::Current().Count(stages::Point::Upscaled) == 0) return result;
   PrimeNgxLoaderSymbols(nullptr);  // D3D11 route: no D3D12 device to derive identity from
   RunBridge(context, handle, parameters, nullptr);
   return result;

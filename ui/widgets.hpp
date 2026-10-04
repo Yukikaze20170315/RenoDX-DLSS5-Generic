@@ -496,9 +496,10 @@ inline bool Switch(const char* id, bool* value) {
 // null, shows over every segment.  The row is the next item's width, which
 // RowLabel sets.  Returns the index clicked this frame, or -1.  A row too
 // narrow for its longest label (ReShade docks the panel at ~450 px) draws a
-// dropdown of the same choices instead of clipped words.
+// dropdown of the same choices instead of clipped words, unless disabled
+// for compact numeric selectors that must remain buttons.
 inline int Segmented(const char* id, const char* const* english, int count,
-                     int current, const char* tooltip) {
+                     int current, const char* tooltip, bool allow_dropdown = true) {
   constexpr float kGap = 2.f;
   constexpr int kMaxSegments = 8;
   const char* labels[kMaxSegments] = {};
@@ -513,7 +514,7 @@ inline int Segmented(const char* id, const char* const* english, int count,
     widest = (std::max)(widest, ImGui::CalcTextSize(labels[i]).x);
   }
   int clicked = -1;
-  if (widest + ImGui::GetStyle().FramePadding.x * 2.f > width) {
+  if (allow_dropdown && widest + ImGui::GetStyle().FramePadding.x * 2.f > width) {
     if (ImGui::BeginCombo(id, current >= 0 && current < count ? labels[current] : Tr("Custom"))) {
       for (int i = 0; i < count; ++i) {
         if (ImGui::Selectable(labels[i], i == current)) clicked = i;

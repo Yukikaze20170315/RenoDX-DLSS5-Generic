@@ -793,36 +793,7 @@ inline bool ReleasePresentPath() {
 // very first evaluate and built an Upscaled NR feature and workset (1.5 s of
 // CPU) for four frames the present path then served anyway.
 inline bool PresentTakesEvaluate() {
-  // Auto-FG serves a stream with no DLSS evaluates. A real DLSS evaluate
-  // (including an independent view) keeps its selected inline insertion.
-  if (!PresentHookServes(false)) return false;
-  if (screenshot::WantsFinalPresent()) {
-    // F5 temporarily reserves this unenhanced game frame for a final-display
-    // comparison. Inline fallback must not enhance it first.
-    return true;
-  }
-  const bool starved =
-      present_unpresented_evaluates.fetch_add(1, std::memory_order_relaxed) + 1
-          >= kPresentStarvedEvaluates
-      && synthetic_tick_active.load(std::memory_order_relaxed);
-  const bool unusable = present_unusable.load(std::memory_order_relaxed);
-  if (!starved && !unusable && !present_prefg_upscaled_active.load(std::memory_order_relaxed)) {
-    present_fallback_episode = false;
-    return true;
-  }
-  (starved ? present_starved_fallbacks : unusable ? present_format_fallbacks : present_prefg_upscaled)
-      .fetch_add(1, std::memory_order_relaxed);
-  present_inline_fallback_pending = true;
-  // Frame generation's episode is logged where it starts (RunPresentPreFg).
-  if (!present_fallback_episode && (starved || unusable)) {
-    present_fallback_episode = true;
-    LogPresent(reshade::log::level::warning,
-               starved ? "present events are starved; the DLSS evaluates run the"
-                         " Upscaled hook point until presents resume"
-                       : "the swapchain cannot be served; the DLSS evaluates run"
-                         " the Upscaled hook point until it can");
-  }
-  return false;
+  return PresentHookServes(false) && (BridgeStagePlan() & 0x80000000u) == 0;
 }
 
 // The guide contract a capture carries, by ProcessInline's rules: the
@@ -1743,7 +1714,7 @@ inline bool UpdateAutoFgFallback(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
   if (!enabled.load(std::memory_order_relaxed)
       || (auto_fg_fallback.load(std::memory_order_relaxed) == 0
-          && hook_point.load(std::memory_order_relaxed) != kHookPresent)) {
+          && stages::Current().Count(stages::Point::Present) == 0)) {
     auto_fg_fallback_active.store(false, std::memory_order_relaxed);
     return false;
   }
@@ -1785,7 +1756,7 @@ inline bool UpdateAutoFgFallback(
     }
   }
   const bool active = auto_fg_fallback.load(std::memory_order_relaxed) != 0
-      && hook_point.load(std::memory_order_relaxed) != kHookPresent
+      && stages::Current().Count(stages::Point::Present) == 0
       && enabled.load(std::memory_order_relaxed)
       && matching == 1 && auto_fg_observation.last_ns > 0
       && SteadyNowNs() - auto_fg_observation.last_ns < 1'000'000'000LL
@@ -2621,7 +2592,7 @@ inline void RunPresentPath(
     return;
   }
   if (screenshot::WantsFinalPresent()
-      && (hook_point.load(std::memory_order_relaxed) != kHookPresent
+      && (stages::Current().Count(stages::Point::Present) == 0
           || present_prefg_active.load(std::memory_order_relaxed)
           || present_inline_fallback_pending)) {
     // Read fallback provenance under the evaluate's lock, before a resumed
@@ -2636,7 +2607,7 @@ inline void RunPresentPath(
       screenshot::FailRequest("unproven_baseline",
                               "exact comparison unavailable with this frame-generation route;"
                               " disable frame generation for F5");
-      if (hook_point.load(std::memory_order_relaxed) != kHookPresent) {
+      if (stages::Current().Count(stages::Point::Present) == 0) {
         CountNrDecline(NrDeclineReason::kScreenshotWait);
         return;
       }

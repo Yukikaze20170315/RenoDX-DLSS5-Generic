@@ -312,6 +312,7 @@ enum Surface : uint32_t {
   kBandMaxA,
   kBandMaxB,
   kLookScratch,
+  kRenderTarget,
   kSurfaceCount,
 };
 struct Workset {
@@ -331,6 +332,8 @@ struct Workset {
   uint32_t id = 0;
   uint64_t use_id = 0;
   uint64_t last_used = 0;
+  uint32_t source_width = 0;
+  uint32_t source_height = 0;
 };
 inline uint32_t next_workset_id = 0;
 inline uint64_t next_workset_use = 1;
@@ -348,14 +351,16 @@ struct RetiredLookHistory {
 struct RetiredNrHandle {
   NVSDK_NGX_Handle* handle = nullptr;
   uint64_t use_id = 0;
+  NVSDK_NGX_Parameter* parameters = nullptr;
 };
 using LookHistoryVk = BasicLookHistory<LookHistoryImage>;
 
-// The game's Vulkan NGX features: feature id and create flags per handle,
-// and for a DLSS/DLSSD feature the NR state that rides its evaluates.
-struct Feature {
-  NVSDK_NGX_Feature id = NVSDK_NGX_Feature_Reserved_Unknown;
+// Each game handle owns independent Render and Upscaled streams, including
+// the normalization governor, NR handles, worksets and temporal look history.
+struct StageFeature {
   uint32_t create_flags = 0;
+  uint32_t channel_offset = UINT32_MAX;
+  uint64_t commit_use = 0;
   reshade::api::device* device = nullptr;
   std::vector<Workset> worksets;
   std::vector<Workset> retired_worksets;
@@ -381,6 +386,18 @@ struct Feature {
   reshade::api::resource commit = {};
   reshade::api::resource_view commit_view = {};
   bool commit_cleared = false;
+  // A skipped evaluate must not lose the game's Reset for this governor.
+  // Consumed independently of the per-slot model reset latches.
+  bool norm_pending_reset = false;
+};
+struct Feature {
+  NVSDK_NGX_Feature id = NVSDK_NGX_Feature_Reserved_Unknown;
+  uint32_t create_flags = 0;
+  reshade::api::device* device = nullptr;
+  FeatureState ngx;
+  uint32_t render_width = 0;
+  uint32_t render_height = 0;
+  StageFeature stages[2];
 };
 inline std::unordered_map<const NVSDK_NGX_Handle*, Feature> features;
 
@@ -415,9 +432,8 @@ inline void RetireScaleSamples(reshade::api::command_list* cmd_list) {
 
 inline std::atomic_uint64_t dlss_evaluates{0};
 inline std::atomic_uint64_t owner_mismatches{0};
-// NRHookPoint=Present on Vulkan: evaluates served at the Upscaled hook point
-// instead (PresentHookServes is false in a Vulkan session).
-inline std::atomic_uint64_t present_fallback{0};
+// Present is served only by the bridge's D3D12 carrier; Vulkan never folds
+// its count into the Upscaled stage.
 // The evaluates a DX11 bridge add-on re-issues on Direct3D 12 pass through
 // (HookedEvaluate) while that path runs NR; the first 4 changes are logged.
 // nr_off_seen_ns: SteadyNowNs of the last evaluate here with NR switched
@@ -1179,6 +1195,70 @@ struct SampledInputScope {
   }
 };
 
+// Exact native-layout scope for game-owned color/output images. Unlike the
+// sampled-input compatibility path, injection declines without local proof.
+struct ImageInputScope {
+  reshade::api::command_list* cmd;
+  NVSDK_NGX_ImageViewInfo_VK info;
+  PFN_vkCmdPipelineBarrier dispatch;
+  VkImageLayout original = kLayoutUndefined;
+  VkImageLayout current = kLayoutUndefined;
+  ImageInputScope(reshade::api::command_list* list, const NVSDK_NGX_ImageViewInfo_VK& image)
+      : cmd(list), info(image), dispatch(native_barrier.load(std::memory_order_acquire)) {
+    if (!dispatch || !layout_observation_complete.load(std::memory_order_acquire)) return;
+    if (const auto* shadow = cmd->get_private_data<ComputeShadow>()) {
+      const auto found = shadow->image_states.find(reinterpret_cast<uint64_t>(info.Image));
+      if (found != shadow->image_states.end()) original = current = found->second;
+    }
+  }
+  bool Valid() const {
+    return original == kLayoutGeneral || original == kLayoutReadOnly
+        || original == kLayoutReadOnlyOptimal || original == static_cast<VkImageLayout>(6)
+        || original == static_cast<VkImageLayout>(7);
+  }
+  void Transition(VkImageLayout next) {
+    const VkImageMemoryBarrier barrier = {
+        static_cast<VkStructureType>(45), nullptr, 0x8000u | 0x10000u, 0x8000u | 0x10000u,
+        current, next, UINT32_MAX, UINT32_MAX, info.Image, info.SubresourceRange};
+    dispatch(reinterpret_cast<VkCommandBuffer>(cmd->get_native()),
+             0x10000u, 0x10000u, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    current = next;
+  }
+  ~ImageInputScope() { if (Valid() && current != original) Transition(original); }
+};
+
+// The descriptor stays alive through the real SR call; the parameter block
+// is restored even when either the injection or the game evaluate throws.
+struct RenderColorScope {
+  NVSDK_NGX_Parameter* parameters;
+  void* original = nullptr;
+  NVSDK_NGX_Resource_VK resource = {};
+  bool redirected = false;
+  reshade::api::command_list* cmd = nullptr;
+  VkImageLayout layout = kLayoutUndefined;
+  explicit RenderColorScope(const NVSDK_NGX_Parameter* block)
+      : parameters(const_cast<NVSDK_NGX_Parameter*>(block)) {}
+  void Redirect(const NVSDK_NGX_Resource_VK& color) {
+    parameters->Get(NVSDK_NGX_Parameter_Color, &original);
+    resource = color;
+    redirected = true;
+    parameters->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(&resource));
+  }
+  ~RenderColorScope() {
+    if (!redirected) return;
+    parameters->Set(NVSDK_NGX_Parameter_Color, original);
+    // NGX preserves the input layout by contract. Restore our resting GENERAL
+    // layout after SR; workset state never retains a game-specific layout.
+    const VkImageMemoryBarrier barrier = {
+        static_cast<VkStructureType>(45), nullptr, 0x8000u | 0x10000u, 0x8000u | 0x10000u,
+        layout, kLayoutGeneral, UINT32_MAX, UINT32_MAX,
+        resource.Resource.ImageViewInfo.Image, resource.Resource.ImageViewInfo.SubresourceRange};
+    native_barrier.load(std::memory_order_acquire)(
+        reinterpret_cast<VkCommandBuffer>(cmd->get_native()), 0x10000u, 0x10000u, 0,
+        0, nullptr, 0, nullptr, 1, &barrier);
+  }
+};
+
 inline void OnBindPipeline(reshade::api::command_list* cmd_list,
                            reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
@@ -1595,7 +1675,7 @@ inline void DestroyLookHistoryImage(reshade::api::device* device,
 
 // Caller holds runtime_mutex. A reset/freed command buffer cannot replay its
 // old recording; until then even a completed submission is still a live use.
-inline void DrainRetiredFeature(Feature* feature) {
+inline void DrainRetiredFeature(StageFeature* feature) {
   // Keep is the same retained-resource comparison on Vulkan as on D3D12:
   // completed recordings permit reuse, but frees wait for feature teardown.
   if (workset_free_policy.load(std::memory_order_relaxed) != 0) return;
@@ -1627,6 +1707,7 @@ inline void DrainRetiredFeature(Feature* feature) {
       DirectCallScope direct;
       runtime.release(it->handle);
     }
+    if (it->parameters != nullptr) bridge::DestroyOwnedParameters(it->parameters);
     it = feature->retired_nr.erase(it);
   }
 }
@@ -1639,7 +1720,7 @@ inline void DrainRetiredFeature(Feature* feature) {
 // runtime's Shutdown1 there), so they are released at the game's NGX
 // Shutdown instead (HookedShutdown) and only a game that skips it leaves
 // them to die with the device.
-inline void FreeFeatureNr(Feature* feature, bool release_nr = true) {
+inline void FreeStageNr(StageFeature* feature, bool release_nr = true) {
   reshade::api::device* const device = feature->device;
   for (const Workset& workset : feature->worksets) {
     DestroyWorkset(device, workset);
@@ -1682,12 +1763,83 @@ inline void FreeFeatureNr(Feature* feature, bool release_nr = true) {
       runtime.release(retired.handle);
     }
   }
+  for (const auto& retired : feature->retired_nr) {
+    if (retired.parameters != nullptr) bridge::DestroyOwnedParameters(retired.parameters);
+  }
   feature->retired_nr.clear();
   for (NrFeatureSlot& slot : feature->slots) {
     if (slot.parameters != nullptr) {
       bridge::DestroyOwnedParameters(slot.parameters);
       slot.parameters = nullptr;
     }
+    slot = {};
+  }
+  feature->commit_use = 0;
+  feature->ngx.norm = {};
+  feature->nr_width = feature->nr_height = 0;
+}
+
+inline void FreeFeatureNr(Feature* feature, bool release_nr = true) {
+  for (auto& stage : feature->stages) FreeStageNr(&stage, release_nr);
+}
+
+// Caller holds runtime_mutex. Keep the handle, its parameters and the
+// independent look history alive until their recorded uses cannot replay.
+inline void RetireStagePass(StageFeature* feature, uint32_t pass) {
+  auto& slot = feature->slots[pass];
+  if (slot.handle != nullptr) {
+    feature->retired_nr.push_back({slot.handle, feature->nr_use[pass], slot.parameters});
+    live_nr_features.fetch_sub(1, std::memory_order_relaxed);
+  } else if (slot.parameters != nullptr) {
+    bridge::DestroyOwnedParameters(slot.parameters);
+  }
+  slot = {};
+  feature->nr_use[pass] = 0;
+  auto& history = feature->look_history[pass];
+  if (history.buffers[0].image.handle != 0 || history.buffers[1].image.handle != 0) {
+    feature->retired_history.push_back(
+        {{history.buffers[0], history.buffers[1]}, feature->look_history_use[pass]});
+  }
+  history = {};
+  feature->look_history_use[pass] = 0;
+}
+
+// Changing count/parameter-channel ownership retires a suffix; only a full
+// stage retirement also retires its worksets and committed divisor.
+inline void RetireStagePasses(StageFeature* feature, uint32_t first) {
+  for (uint32_t pass = first; pass < kMaxNrPasses; ++pass) {
+    RetireStagePass(feature, pass);
+  }
+  if (first != 0) return;
+  for (auto& workset : feature->worksets) feature->retired_worksets.push_back(std::move(workset));
+  feature->worksets.clear();
+  if (feature->commit.handle != 0) {
+    Workset retired;
+    retired.images[0] = feature->commit;
+    retired.views[0] = feature->commit_view;
+    retired.use_id = feature->commit_use;
+    feature->retired_worksets.push_back(retired);
+  }
+  feature->commit = {};
+  feature->commit_view = {};
+  feature->commit_cleared = false;
+  feature->commit_use = 0;
+  feature->ngx.norm = {};
+  feature->nr_width = feature->nr_height = 0;
+}
+
+// Caller holds runtime_mutex. A failed pass leaves the stage's allocation
+// contract and successful prefix intact so retry backoff and warmup survive.
+inline void FailStagePass(StageFeature* feature, uint32_t pass) {
+  const uint32_t fail_count = feature->slots[pass].fail_count;
+  RetireStagePass(feature, pass);
+  auto& slot = feature->slots[pass];
+  slot.fail_count = fail_count;
+  slot.failed = true;
+  slot.failed_ns = SteadyNowNs();
+  // Later passes missed an input; the failed pass resets when recreated.
+  for (uint32_t later = pass + 1; later < kMaxNrPasses; ++later) {
+    feature->slots[later].pending_reset = true;
   }
 }
 
@@ -1772,8 +1924,38 @@ inline void SampleScale(reshade::api::command_list* cmd, reshade::api::device* a
 
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Handle* handle,
-                                 const NVSDK_NGX_Parameter* parameters) {
+                                 const NVSDK_NGX_Parameter* parameters,
+                                 stages::Point stage,
+                                 RenderColorScope* render_color = nullptr) {
   using namespace reshade::api;
+  const stages::Scope stage_scope(stage);
+  const bool pre_sr = stage == stages::Point::Render;
+  if (stage == stages::Point::Present) return NrDeclineReason::kSourceOther;
+  const uint32_t stack = stages::Count();
+  if (!stages::Current().Valid()) return NrDeclineReason::kMalformedEvaluate;
+  // Reconcile even zero-count stages before inspecting any image. No caller
+  // may hold runtime_mutex across ProcessNr (CheckExtensions uses the loader).
+  {
+    RuntimeLock lock(runtime_mutex);
+    const auto found = features.find(handle);
+    if (found == features.end()) return NrDeclineReason::kNgxNotDlssEvaluation;
+    auto& feature = found->second.stages[pre_sr ? 0 : 1];
+    feature.device = found->second.device;
+    feature.create_flags = found->second.create_flags;
+    const uint32_t offset = stages::Channel(0);
+    if (feature.channel_offset != offset) RetireStagePasses(&feature, 0);
+    feature.channel_offset = offset;
+    RetireStagePasses(&feature, stack);
+    DrainRetiredFeature(&feature);
+    if (stack == 0) return NrDeclineReason::kZeroStrengthPassthrough;
+    if (stack > kMaxNrPasses) return NrDeclineReason::kMalformedEvaluate;
+    if (pre_sr && found->second.id != kFeatureDlss) {
+      static std::atomic_bool logged{false};
+      if (!logged.exchange(true)) Log(reshade::log::level::warning,
+          "Vulkan Render NR declined: pre-SR requires an SR Color contract; RR is not supported");
+      return NrDeclineReason::kPreSrGeometry;
+    }
+  }
   command_list* cmd = nullptr;
   {
     std::shared_lock lock(command_lists_mutex);
@@ -1781,6 +1963,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (found != command_lists.end()) cmd = found->second.list;
   }
   if (cmd == nullptr) return NrDeclineReason::kMalformedEvaluate;
+  struct ComputeRestoreScope {
+    command_list* cmd;
+    bool active = false;
+    ~ComputeRestoreScope() { if (active) RestoreComputeState(cmd); }
+  } restore{cmd};
   reshade::api::device* const api_device = cmd->get_device();
   const VkDevice device = reinterpret_cast<VkDevice>(api_device->get_native());
   auto* const parameter_block = const_cast<NVSDK_NGX_Parameter*>(parameters);
@@ -1794,13 +1981,25 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                ? resource
                : nullptr;
   };
-  NVSDK_NGX_Resource_VK* const output = resource_vk(NVSDK_NGX_Parameter_Output);
+  NVSDK_NGX_Resource_VK* const output = resource_vk(
+      pre_sr ? NVSDK_NGX_Parameter_Color : NVSDK_NGX_Parameter_Output);
   NVSDK_NGX_Resource_VK* const depth = resource_vk(NVSDK_NGX_Parameter_Depth);
   NVSDK_NGX_Resource_VK* const motion = resource_vk(NVSDK_NGX_Parameter_MotionVectors);
   if (depth == nullptr || motion == nullptr) return NrDeclineReason::kNgxMissingGuides;
-  if (output == nullptr || !output->ReadWrite) return NrDeclineReason::kNgxOutputGeometry;
-  const NVSDK_NGX_ImageViewInfo_VK& out = output->Resource.ImageViewInfo;
-  const resource output_image = {reinterpret_cast<uint64_t>(out.Image)};
+  if (output == nullptr || (!pre_sr && !output->ReadWrite)) return NrDeclineReason::kNgxOutputGeometry;
+  NVSDK_NGX_ImageViewInfo_VK out = output->Resource.ImageViewInfo;
+  const resource source_image = {reinterpret_cast<uint64_t>(out.Image)};
+  resource output_image = source_image;
+  ImageInputScope source_layout(cmd, out);
+  if (!source_layout.Valid()
+      || (pre_sr && source_layout.original != kLayoutGeneral
+          && source_layout.original != kLayoutReadOnly
+          && source_layout.original != kLayoutReadOnlyOptimal)) {
+    static std::atomic_bool logged{false};
+    if (pre_sr && !logged.exchange(true)) Log(reshade::log::level::warning,
+        "Vulkan Render NR declined: Color has no proven shader-readable native layout");
+    return pre_sr ? NrDeclineReason::kPreSrNoStateTarget : NrDeclineReason::kStateShadowUnavailable;
+  }
   const ngx_serial::Call ngx_turn;
   {
     RuntimeLock owner_lock(runtime_mutex);
@@ -1832,19 +2031,67 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   RuntimeLock lock(runtime_mutex);
   const auto found = features.find(handle);
   if (found == features.end()) return NrDeclineReason::kNgxNotDlssEvaluation;
-  Feature& feature = found->second;
-  if (feature.device == nullptr) feature.device = api_device;
-  const resource_desc output_desc = api_device->get_resource_desc(output_image);
-  if (out.SubresourceRange.baseMipLevel >= output_desc.texture.levels
-      || out.SubresourceRange.baseArrayLayer >= output_desc.texture.depth_or_layers) {
-    return NrDeclineReason::kNgxOutputGeometry;
+  Feature& game = found->second;
+  StageFeature& feature = game.stages[pre_sr ? 0 : 1];
+  if (game.device == nullptr) game.device = api_device;
+  feature.device = api_device;
+  resource_desc output_desc = api_device->get_resource_desc(source_image);
+  const auto output_view_desc = api_device->get_resource_view_desc(
+      {reinterpret_cast<uint64_t>(out.ImageView)});
+  static std::atomic_uint32_t contract_logs[2];
+  if (contract_logs[pre_sr ? 0 : 1].fetch_add(1, std::memory_order_relaxed) < 4) {
+    std::ostringstream text;
+    text << "Vulkan NR image contract stage=" << (pre_sr ? "render" : "upscaled")
+         << " type=" << static_cast<uint32_t>(output_desc.type)
+         << " extent=" << output_desc.texture.width << 'x' << output_desc.texture.height
+         << " samples=" << output_desc.texture.samples
+         << " levels=" << output_desc.texture.levels
+         << " layers=" << output_desc.texture.depth_or_layers
+         << " usage=" << static_cast<uint32_t>(output_desc.usage)
+         << " format=" << static_cast<uint32_t>(output_desc.texture.format)
+         << " view_format=" << static_cast<uint32_t>(output_view_desc.format)
+         << " ngx_format=" << static_cast<uint32_t>(out.Format)
+         << " aspect=" << out.SubresourceRange.aspectMask
+         << " mip=" << out.SubresourceRange.baseMipLevel << '/' << out.SubresourceRange.levelCount
+         << " layer=" << out.SubresourceRange.baseArrayLayer << '/' << out.SubresourceRange.layerCount
+         << " layout=" << static_cast<uint32_t>(source_layout.original)
+         << " flags=" << feature.create_flags;
+    Log(reshade::log::level::info, text.str());
   }
+  if (out.SubresourceRange.levelCount == UINT32_MAX
+      && out.SubresourceRange.baseMipLevel < output_desc.texture.levels) {
+    out.SubresourceRange.levelCount = output_desc.texture.levels - out.SubresourceRange.baseMipLevel;
+  }
+  if (out.SubresourceRange.layerCount == UINT32_MAX
+      && out.SubresourceRange.baseArrayLayer < output_desc.texture.depth_or_layers) {
+    out.SubresourceRange.layerCount = output_desc.texture.depth_or_layers - out.SubresourceRange.baseArrayLayer;
+  }
+  // Layout observation only proves single-subresource images. Copy requires
+  // TRANSFER_SRC on the game image; Render never requires STORAGE or DST.
+  if (output_desc.type != resource_type::texture_2d || output_desc.texture.samples != 1
+      || output_desc.texture.levels != 1 || output_desc.texture.depth_or_layers != 1
+      || out.SubresourceRange.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT
+      || out.SubresourceRange.levelCount != 1 || out.SubresourceRange.layerCount != 1
+      || (output_desc.usage & resource_usage::copy_source) == 0
+      || output_view_desc.format == format::unknown
+      || (output_view_desc.format != output_desc.texture.format
+          && format_to_typeless(output_view_desc.format) != output_desc.texture.format)
+      || (!pre_sr && (output_desc.usage & resource_usage::unordered_access) == 0)
+      || out.SubresourceRange.baseMipLevel >= output_desc.texture.levels
+      || out.SubresourceRange.baseArrayLayer >= output_desc.texture.depth_or_layers) {
+    static std::atomic_bool logged{false};
+    if (pre_sr && !logged.exchange(true)) Log(reshade::log::level::warning,
+        "Vulkan Render NR declined: Color must be a single-sample/subresource TRANSFER_SRC image with a matching view format");
+    return pre_sr ? NrDeclineReason::kPreSrGeometry : NrDeclineReason::kNgxOutputGeometry;
+  }
+  // ReShade reports mutable Vulkan images as typeless; the view fixes their interpretation.
+  output_desc.texture.format = output_view_desc.format;
   const uint32_t resource_width = std::max(1u, output_desc.texture.width >> out.SubresourceRange.baseMipLevel);
   const uint32_t resource_height = std::max(1u, output_desc.texture.height >> out.SubresourceRange.baseMipLevel);
   const uint32_t output_subresource = out.SubresourceRange.baseMipLevel
       + out.SubresourceRange.baseArrayLayer * output_desc.texture.levels;
   const bool subrects = GetInt(parameters, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects,
-                              feature.ngx.output_subrects_enabled ? 1 : 0) != 0;
+                              game.ngx.output_subrects_enabled ? 1 : 0) != 0;
   uint32_t output_x = subrects ? GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X) : 0;
   uint32_t output_y = subrects ? GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y) : 0;
   const uint32_t evaluate_width = GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth);
@@ -1855,14 +2102,63 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     // As on D3D12, the create contract wins: NGX's evaluate helper does not
     // write OutWidth/OutHeight, so a shared parameter block can contain a
     // stale render size. The Declared override preserves the older reading.
-    width = nr_output_rect.load() != 1u && feature.ngx.declared_output_width != 0
-                ? feature.ngx.declared_output_width : evaluate_width != 0 ? evaluate_width : width;
-    height = nr_output_rect.load() != 1u && feature.ngx.declared_output_height != 0
-                 ? feature.ngx.declared_output_height : evaluate_height != 0 ? evaluate_height : height;
+    width = nr_output_rect.load() != 1u && game.ngx.declared_output_width != 0
+                ? game.ngx.declared_output_width : evaluate_width != 0 ? evaluate_width : width;
+    height = nr_output_rect.load() != 1u && game.ngx.declared_output_height != 0
+                 ? game.ngx.declared_output_height : evaluate_height != 0 ? evaluate_height : height;
   }
-  if (output_x >= resource_width || output_y >= resource_height) output_x = output_y = 0;
-  width = std::min(width, resource_width - output_x);
-  height = std::min(height, resource_height - output_y);
+  const uint32_t render_width = GetUInt(parameters,
+      NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, game.render_width);
+  const uint32_t render_height = GetUInt(parameters,
+      NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, game.render_height);
+  if (pre_sr) {
+    output_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+    output_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
+    width = render_width;
+    height = render_height;
+    // Preserve Color bases for real SR by keeping a full-size private image.
+    // NR operates only on the declared crop. Guides retain their own bases.
+    const auto fits = [&](const NVSDK_NGX_Resource_VK* guide, uint32_t x, uint32_t y,
+                          uint32_t w, uint32_t h) {
+      const auto& image = guide->Resource.ImageViewInfo;
+      const auto desc = api_device->get_resource_desc({reinterpret_cast<uint64_t>(image.Image)});
+      return desc.type == resource_type::texture_2d && desc.texture.samples == 1
+          && image.SubresourceRange.baseMipLevel < desc.texture.levels
+          && image.SubresourceRange.baseArrayLayer < desc.texture.depth_or_layers
+          && (image.SubresourceRange.levelCount == 1
+              || (image.SubresourceRange.levelCount == UINT32_MAX
+                  && image.SubresourceRange.baseMipLevel + 1 == desc.texture.levels))
+          && (image.SubresourceRange.layerCount == 1
+              || (image.SubresourceRange.layerCount == UINT32_MAX
+                  && image.SubresourceRange.baseArrayLayer + 1 == desc.texture.depth_or_layers))
+          && image.Width <= std::max(1u, desc.texture.width >> image.SubresourceRange.baseMipLevel)
+          && image.Height <= std::max(1u, desc.texture.height >> image.SubresourceRange.baseMipLevel)
+          && w != 0 && h != 0 && x < guide->Resource.ImageViewInfo.Width
+          && y < guide->Resource.ImageViewInfo.Height
+          && w <= guide->Resource.ImageViewInfo.Width - x
+          && h <= guide->Resource.ImageViewInfo.Height - y;
+    };
+    // High-resolution MV requires the original SR output grid, not the
+    // pre-SR target size. Until that guide transport exists, explicitly decline.
+    if (render_color == nullptr || width == 0 || height == 0
+        || out.Width != resource_width || out.Height != resource_height
+        || output_x >= resource_width || output_y >= resource_height
+        || width > resource_width - output_x || height > resource_height - output_y
+        || (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) == 0
+        || !fits(depth, GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),
+                 GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y), width, height)
+        || !fits(motion, GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),
+                 GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y), width, height)) {
+      static std::atomic_bool logged{false};
+      if (!logged.exchange(true)) Log(reshade::log::level::warning,
+          "Vulkan Render NR declined: Color crop and depth/MV guides must fit the render grid; high-resolution MV transport is unsupported");
+      return NrDeclineReason::kPreSrGeometry;
+    }
+  } else {
+    if (output_x >= resource_width || output_y >= resource_height) output_x = output_y = 0;
+    width = std::min(width, resource_width - output_x);
+    height = std::min(height, resource_height - output_y);
+  }
   // HdrMode 1 (scene-linear) for float outputs, 0 (display-encoded) for
   // UNORM; an sRGB or other format keeps the game's image, named once.
   uint32_t hdr_mode = 0;
@@ -1913,7 +2209,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                               [&](const Workset& w) {
                                 return w.output == out.Image && w.width == width
                                     && w.height == height && w.output_format == output_desc.texture.format
-                                    && w.hdr_mode == hdr_mode;
+                                    && w.hdr_mode == hdr_mode
+                                    && w.source_width == resource_width && w.source_height == resource_height;
                               });
   if (workset == feature.worksets.end()) {
     if (feature.worksets.size() >= std::max(1u, max_worksets.load())) {
@@ -1926,6 +2223,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                    && candidate.height == height
                                    && candidate.output_format == output_desc.texture.format
                                    && candidate.hdr_mode == hdr_mode
+                                   && candidate.source_width == resource_width
+                                   && candidate.source_height == resource_height
                                    && RecordedUseComplete(candidate.use_id);
                              });
       if (workset != feature.worksets.end()) {
@@ -1948,6 +2247,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (workset == feature.worksets.end()) {
       Workset created = {out.Image, width, height, output_desc.texture.format};
       created.hdr_mode = static_cast<uint8_t>(hdr_mode);
+      created.source_width = resource_width;
+      created.source_height = resource_height;
       created.units = current_units;
       created.id = next_workset_id++;
       created.use_id = next_use_id++;
@@ -1977,7 +2278,6 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     feature.ngx.norm.primed = false;
     for (NrFeatureSlot& slot : feature.slots) slot.pending_reset = true;
   }
-  const uint32_t stack = std::clamp(stack_passes.load(), 1u, kMaxNrPasses);
   // Explicit zero strength on an HDR frame: nothing is recorded and the
   // game's output passes through bit-identical (ChainActive).
   if (hdr_mode != 0 && !ChainActive(*workset, stack)) {
@@ -2023,6 +2323,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                           hdr_mode != 0);
     NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     {
+      restore.active = true;
       DirectCallScope direct;
       const lastgasp::InsideCall inside("nr-create-vk");
       try {
@@ -2084,6 +2385,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     format image_format = format::r16g16b16a16_float;
     resource_usage usage = resource_usage::unordered_access;
     switch (surface) {
+      case kRenderTarget:
+        image_width = resource_width;
+        image_height = resource_height;
+        image_format = output_desc.texture.format;
+        usage |= resource_usage::copy_source | resource_usage::copy_dest;
+        break;
       case kOriginal:
         image_format = output_desc.texture.format;
         usage = resource_usage::copy_dest;
@@ -2127,6 +2434,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       default:
         break;
     }
+    usage |= resource_usage::copy_source;
     if (!api_device->create_resource(
             resource_desc(image_width, image_height, 1, 1, image_format, 1,
                           memory_heap::gpu_only, usage | resource_usage::shader_resource),
@@ -2145,7 +2453,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     workset->state[surface] = resource_usage::undefined;
     return true;
   };
-  bool made = ensure(kOriginal) && ensure(kProxy) && ensure(kNeural);
+  bool made = ensure(kOriginal) && ensure(kProxy) && ensure(kNeural)
+      && (!pre_sr || ensure(kRenderTarget));
   if (hdr_mode != 0) {
     made = made && ensure(kWork0) && ensure(kWorkA) && (passes < 2 || ensure(kWorkB))
         && (workset->units.absolute || ensure(kScale)) && ensure(kBlockMean);
@@ -2158,6 +2467,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                   resource_desc(1, 1, 1, 1, format::r32g32b32a32_float, 1, memory_heap::gpu_only,
                                 resource_usage::unordered_access | resource_usage::copy_dest),
                   nullptr, resource_usage::undefined, &feature.commit);
+      if (made) feature.commit_use = next_use_id++;
     }
     // A view failure can be transient. Keep the valid resource and retry the
     // missing view on the next evaluate instead of wedging this stream.
@@ -2182,12 +2492,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   }
   workset->last_used = next_workset_use++;
   TrackRecordedUse(cmd, workset->use_id);
-  // The look stage (look_stage.hpp), as the D3D12 after path runs it: the
-  // same snapshot (Detail stability Auto engages here), and N' shaped only
-  // when a gain is off identity or a temporal filter runs.  NR runs 1:1 on
-  // Vulkan, so the transport never does.  Surfaces the look cannot have
+  if (hdr_mode != 0 && !workset->units.absolute) TrackRecordedUse(cmd, feature.commit_use);
+  // Match D3D12: Detail stability Auto engages only after SR; explicit
+  // Always/Stabilize settings still apply to both stages. N' is shaped only
+  // when a gain is off identity or a temporal filter runs. NR runs 1:1 on
+  // Vulkan, so the transport never does. Surfaces the look cannot have
   // leave it off for the frame; NR runs on.
-  const look::Settings look_settings = LookSettingsSnapshot(true);
+  const look::Settings look_settings = LookSettingsSnapshot(!pre_sr);
   if (edit_trace_enabled.load()) {
     static std::atomic_bool logged{false};
     if (!logged.exchange(true)) {
@@ -2226,7 +2537,17 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     const resource_usage storage = resource_usage::unordered_access;
     Barrier(cmd, 1, &none, &storage, &storage);
   };
-  barrier(output_image, resource_usage::unordered_access, resource_usage::copy_source);
+  restore.active = true;
+  source_layout.Transition(static_cast<VkImageLayout>(6));
+  if (pre_sr) {
+    transition(kRenderTarget, resource_usage::copy_dest);
+    cmd->copy_texture_region(source_image, 0, nullptr, images[kRenderTarget], 0, nullptr);
+    transition(kRenderTarget, resource_usage::copy_source);
+    output_image = images[kRenderTarget];
+    out.Image = reinterpret_cast<VkImage>(output_image.handle);
+    out.ImageView = reinterpret_cast<VkImageView>(views[kRenderTarget].handle);
+    source_layout.Transition(source_layout.original);
+  }
   transition(kOriginal, resource_usage::copy_dest);
   if (hdr_mode != 0 && !workset->units.absolute && !feature.commit_cleared) {
     barrier(feature.commit, resource_usage::undefined, resource_usage::general);
@@ -2247,7 +2568,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const subresource_box original_box = {0, 0, 0, width, height, 1};
   cmd->copy_texture_region(output_image, output_subresource, &output_box,
                            images[kOriginal], 0, &original_box);
-  barrier(output_image, resource_usage::copy_source, resource_usage::unordered_access);
+  if (pre_sr) transition(kRenderTarget, resource_usage::unordered_access);
+  else source_layout.Transition(kLayoutGeneral);
   transition(kOriginal, resource_usage::shader_resource);
   const uint32_t groups_x = (width + 15) / 16;
   const uint32_t groups_y = (height + 15) / 16;
@@ -2342,7 +2664,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
       feature.ngx.create_flags = feature.create_flags;
       EvaluationContract frame;
-      frame.frame_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0);
+      frame.frame_reset = feature.norm_pending_reset ? 1 : 0;
       frame.pre_exposure = current.pre_exposure > 0.f ? current.pre_exposure : 1.f;
       frame.exposure_scale = current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
       frame.feed = SelectFeed(&feature.ngx, current, workset->hdr_mode, workset->units, true,
@@ -2395,6 +2717,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       barrier(feature.commit, resource_usage::unordered_access,
               resource_usage::unordered_access);
       transition(kScale, resource_usage::shader_resource);
+      // Only this stage's recorded normalization consumes its reset latch.
+      feature.norm_pending_reset = false;
       SampleScale(cmd, api_device, images[kScale], workset->id, plan.guarded);
     }
   }
@@ -2410,12 +2734,6 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       ImageResource(views[kProxy], images[kProxy], width, height, false);
   NVSDK_NGX_Resource_VK neural_vk =
       ImageResource(views[kNeural], images[kNeural], width, height, true);
-  const uint32_t render_width =
-      GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-              depth->Resource.ImageViewInfo.Width);
-  const uint32_t render_height =
-      GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
-              depth->Resource.ImageViewInfo.Height);
   const uint32_t motion_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
   const uint32_t motion_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
   // The shared contract helper uses only Width/Height from this description.
@@ -2435,12 +2753,15 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   ResolveMotionScale(&motion_contract);
   const float motion_scale_x = motion_contract.motion_scale_x;
   const float motion_scale_y = motion_contract.motion_scale_y;
-  const int32_t frame_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0);
+  // HookedEvaluate latched the game's Reset in each slot before any bypass.
+  const int32_t frame_reset = 0;
   // Every pass of this frame resets against the same epoch (ProcessInline).
   const uint64_t chain_reset_epoch = history_reset_epoch.load(std::memory_order_relaxed);
   const resource_view output_view = {reinterpret_cast<uint64_t>(out.ImageView)};
   float final_transfer = 0.f;
   float final_color = 0.f;
+  uint32_t model_passes = 0;
+  uint32_t bypassed_passes = 0;
   for (uint32_t pass = 0; pass < passes; ++pass) {
     const Surface ref = hdr_mode != 0
                             ? (pass == 0 ? kWork0 : ((pass & 1) != 0 ? kWorkA : kWorkB))
@@ -2457,6 +2778,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       transition(write, resource_usage::copy_dest);
       cmd->copy_texture_region(images[ref], 0, nullptr, images[write], 0, nullptr);
       transition(write, resource_usage::shader_resource);
+      ++bypassed_passes;
       continue;
     }
     // 2c. Encode the running image into the proxy (v6: the divisor texel at
@@ -2538,6 +2860,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (NVSDK_NGX_FAILED(result)) {
       // The output is untouched (the passes before this one wrote only
       // scratch images), so the frame keeps the game's image.
+      FailStagePass(&feature, pass);
       static std::atomic_bool logged{false};
       if (!logged.exchange(true)) {
         char text[160];
@@ -2547,10 +2870,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                  static_cast<uint32_t>(result), pass + 1);
         Log(reshade::log::level::error, text);
       }
-      RestoreComputeState(cmd);
       return NrDeclineReason::kFailureBackoff;
     }
     nr_passes.fetch_add(1, std::memory_order_relaxed);
+    ++model_passes;
     slot.fail_count = 0;
 
     // 4. The look stage on this pass's N (RunLookStage's shaping half; the
@@ -2756,14 +3079,33 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   }
   // Make the output's writes visible to what the game records next.
   barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);
-  RestoreComputeState(cmd);
-  const uint64_t count = nr_evaluates.fetch_add(1, std::memory_order_relaxed) + 1;
-  ++successful_evaluations;
-  if (count == 1 || count == 60 || count == 600) {
+  if (pre_sr) {
+    // The game sees the same Color format, extent, bases and native layout.
+    // Only the backing image/view changes until its SR evaluate returns.
+    NVSDK_NGX_Resource_VK redirected = *output;
+    redirected.Resource.ImageViewInfo = out;
+    const VkImageMemoryBarrier ready = {
+        static_cast<VkStructureType>(45), nullptr, 0x20u | 0x40u, 0x8000u | 0x10000u,
+        kLayoutGeneral, source_layout.original, UINT32_MAX, UINT32_MAX,
+        out.Image, out.SubresourceRange};
+    source_layout.dispatch(command_buffer, 0x10000u, 0x10000u, 0,
+                           0, nullptr, 0, nullptr, 1, &ready);
+    render_color->cmd = cmd;
+    render_color->layout = source_layout.original;
+    render_color->Redirect(redirected);
+  }
+  nr_evaluates.fetch_add(1, std::memory_order_relaxed);
+  static std::atomic_uint64_t stage_successes[2];
+  const uint64_t count =
+      stage_successes[pre_sr ? 0 : 1].fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count <= 4 || count == 60 || count % 600 == 0) {
     std::ostringstream text;
     text << "Vulkan feature 18 evaluation succeeded (count=" << count << ", " << width
-         << 'x' << height << ", codec " << (hdr_mode != 0 ? "v6" : "legacy") << ", "
-         << passes << (passes == 1 ? " pass" : " passes")
+         << 'x' << height << ", codec " << (hdr_mode != 0 ? "v6" : "legacy")
+         << ", stage=" << (pre_sr ? "render" : "upscaled")
+         << " requested=" << stack << " model_passes=" << model_passes
+         << " bypassed=" << bypassed_passes << " pending=" << (stack - passes)
+         << " plan=" << stages::Current().packed
          << (look_shape ? ", look shaped" : "") << ')';
     Log(reshade::log::level::info, text.str());
   }
@@ -2936,6 +3278,8 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
         reinterpret_cast<VkDevice>(features[*output_handle].device->get_native()),
         std::memory_order_relaxed);
   }
+  features[*output_handle].render_width = GetUInt(parameters, NVSDK_NGX_Parameter_Width);
+  features[*output_handle].render_height = GetUInt(parameters, NVSDK_NGX_Parameter_Height);
   FeatureState& contract = features[*output_handle].ngx;
   contract.declared_output_width = GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth);
   contract.declared_output_height = GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight);
@@ -2965,6 +3309,63 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreate1(
   });
 }
 
+// Called outside runtime_mutex. Version 1 bridges retain FG presentation but
+// no longer mirror Render/Upscaled NR through their D3D12 carrier. Presence
+// alone is insufficient: this ABI is uint32_t __cdecl(void), returning 1.
+inline bool BridgeStageProtocol() {
+  if (InsideDllMain()) return false;
+  NoteLoaderCall("Vulkan/BridgeStageProtocol", LoaderCallSafety::kUnsafeUnderLoaderLock);
+  // The enclosing NGX turn serializes this cache. Retain a path, never a stale
+  // HMODULE; a fresh reference and version check also handle bridge reloads.
+  static std::wstring known_path;
+  const auto supports = [](HMODULE module) {
+    const auto version = reinterpret_cast<uint32_t(__cdecl*)()>(
+        GetProcAddress(module, "DLSS5BridgeStageProtocolVersion"));
+    return version != nullptr && version() == 1;
+  };
+  if (!known_path.empty()) {
+    HMODULE pinned = nullptr;
+    if (GetModuleHandleExW(0, known_path.c_str(), &pinned)) {
+      const bool supported = supports(pinned);
+      FreeLibrary(pinned);
+      if (supported) return true;
+    }
+    known_path.clear();
+  }
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                                            GetCurrentProcessId());
+  if (snapshot == INVALID_HANDLE_VALUE) return false;
+  bool supported = false;
+  MODULEENTRY32W entry = {};
+  entry.dwSize = sizeof(entry);
+  for (BOOL ok = Module32FirstW(snapshot, &entry); ok; ok = Module32NextW(snapshot, &entry)) {
+    std::wstring name(entry.szModule);
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+    if ((name.rfind(L"dlss5-bridge", 0) != 0 && name.rfind(L"dlss5-feed", 0) != 0)
+        || name.find(L".addon") == std::wstring::npos) continue;
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(entry.hModule), &pinned)) continue;
+    supported = supports(pinned);
+    if (supported) known_path = entry.szExePath;
+    FreeLibrary(pinned);
+    if (supported) break;
+  }
+  CloseHandle(snapshot);
+  return supported;
+}
+
+// Caller holds the NGX turn and runtime_mutex and has verified an SR/RR
+// feature. A game Reset belongs to this feature, not the global reset epoch.
+inline void LatchFeatureReset(Feature* feature, const NVSDK_NGX_Parameter* parameters) {
+  if (GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0) != 1) return;
+  for (auto& stage : feature->stages) {
+    for (auto& slot : stage.slots) slot.pending_reset = true;
+    stage.norm_pending_reset = true;
+  }
+}
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
     VkCommandBuffer command_buffer, const NVSDK_NGX_Handle* handle,
@@ -2977,6 +3378,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
   if (!callback_scope || !nesting.outermost || InsideDirectCall()) {
     return real(command_buffer, handle, parameters, callback);
   }
+  const stages::Scope stage_plan(stages::Point::Upscaled);
   const EvaluateChainScope chain_scope;
   // Counted in `seen` from here until this evaluate names its terminal.
   const EvaluateInFlightScope in_flight(true);
@@ -2986,24 +3388,27 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
   // Hold the NGX reservation through NR injection, with the process-wide
   // NGX turn before runtime_mutex just as Present and retirement acquire it.
   const ngx_serial::Call ngx_turn;
-  const NVSDK_NGX_Result result = real(command_buffer, handle, parameters, callback);
-  if (NVSDK_NGX_FAILED(result)) {
-    CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
+  const auto passthrough = [&](NrDeclineReason decline) {
+    const auto result = real(command_buffer, handle, parameters, callback);
+    CountNrDecline(NVSDK_NGX_FAILED(result) ? NrDeclineReason::kGameEvaluateFailed : decline);
     return result;
+  };
+  if (command_buffer == nullptr || handle == nullptr || parameters == nullptr) {
+    return passthrough(NrDeclineReason::kMalformedEvaluate);
+  }
+  bool eligible = false;
+  {
+    RuntimeLock lock(runtime_mutex);
+    const auto feature = features.find(handle);
+    eligible = feature != features.end()
+        && (feature->second.id == kFeatureDlss || feature->second.id == kFeatureDlssd);
+    if (eligible) LatchFeatureReset(&feature->second, parameters);
   }
   if (!enabled.load()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
-    CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
-    return result;
+    return passthrough(NrDeclineReason::kNrDisabledEvaluation);
   }
-  if (command_buffer == nullptr || handle == nullptr || parameters == nullptr) {
-    CountNrDecline(NrDeclineReason::kMalformedEvaluate);
-    return result;
-  }
-  if (NrYieldsToForeign()) {
-    CountNrDecline(NrDeclineReason::kForeignNr);
-    return result;
-  }
+  if (NrYieldsToForeign()) return passthrough(NrDeclineReason::kForeignNr);
   // v8.5.0-rc4: a DX11 bridge add-on of another project that re-issues this
   // evaluate as a Direct3D 12 DLSS evaluate on its own device, where the
   // D3D12 path serves NR once per frame.  BG3 v8.5.0-rc1: 10170 D3D12
@@ -3022,7 +3427,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
       foreign_dx11_tool_seen.load(std::memory_order_relaxed)
       && !d3d12_present_seen.load(std::memory_order_relaxed) && d3d12_success != 0
       && SteadyNowNs() - std::max(d3d12_success, nr_off_seen_ns.load(std::memory_order_relaxed))
-             < 5'000'000'000;
+             < 5'000'000'000
+      && !BridgeStageProtocol();
   if (bridge_yielding.exchange(bridge_serves) != bridge_serves
       && bridge_yield_changes.fetch_add(1, std::memory_order_relaxed) < 4) {
     Log(reshade::log::level::info,
@@ -3032,33 +3438,37 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
                       : "Vulkan DLSS evaluates are served again: the DX11 bridge's Direct3D 12"
                         " path ran no NR for 5 s");
   }
-  if (bridge_serves) {
-    CountNrDecline(NrDeclineReason::kSourceOther);
-    return result;
-  }
-  {
-    RuntimeLock lock(runtime_mutex);
-    const auto feature = features.find(handle);
-    if (feature == features.end()
-        || (feature->second.id != kFeatureDlss && feature->second.id != kFeatureDlssd)) {
-      CountNrDecline(NrDeclineReason::kNgxNotDlssEvaluation);
-      return result;
-    }
-  }
+  if (bridge_serves) return passthrough(NrDeclineReason::kSourceOther);
+  if (!eligible) return passthrough(NrDeclineReason::kNgxNotDlssEvaluation);
   if (dlss_evaluates.fetch_add(1, std::memory_order_relaxed) == 0) {
     Log(reshade::log::level::info,
         "first Vulkan DLSS evaluate intercepted (slot=" + std::to_string(Slot) + ")");
   }
-  if (hook_point.load(std::memory_order_relaxed) == kHookPresent
-      && present_fallback.fetch_add(1, std::memory_order_relaxed) == 0) {
-    Log(reshade::log::level::warning,
-        "NRHookPoint=Present is not served on Vulkan; NR runs at the Upscaled"
-        " hook point (vk[present_fallback=] counts these evaluates)");
+  NrDeclineReason render_decline = NrDeclineReason::kZeroStrengthPassthrough;
+  NrDeclineReason upscaled_decline = NrDeclineReason::kZeroStrengthPassthrough;
+  NVSDK_NGX_Result result;
+  {
+    RenderColorScope color(parameters);
+    GuardHook([&] {
+      render_decline = ProcessNr(command_buffer, handle, parameters, stages::Point::Render, &color);
+    });
+    result = real(command_buffer, handle, parameters, callback);
+  }
+  if (NVSDK_NGX_FAILED(result)) {
+    CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
+    return result;
   }
   GuardHook([&] {
-    const NrDeclineReason decline = ProcessNr(command_buffer, handle, parameters);
-    if (decline != NrDeclineReason::kCount) CountNrDecline(decline);
+    upscaled_decline = ProcessNr(command_buffer, handle, parameters, stages::Point::Upscaled);
   });
+  // Keep the evaluate funnel one terminal per game evaluate. Present belongs
+  // to the bridge carrier and never supplies a fallback layer here.
+  if (render_decline == NrDeclineReason::kCount || upscaled_decline == NrDeclineReason::kCount) {
+    ++successful_evaluations;
+  } else {
+    CountNrDecline(stages::Current().Count(stages::Point::Upscaled) != 0
+                       ? upscaled_decline : render_decline);
+  }
   return result;
 }
 
@@ -3302,7 +3712,7 @@ inline std::string Telemetry() {
       << " owner_mismatch=" << owner_mismatches.load(std::memory_order_relaxed)
       << " nr_evals=" << nr_evaluates.load(std::memory_order_relaxed)
       << " nr_passes=" << nr_passes.load(std::memory_order_relaxed)
-      << " present_fallback=" << present_fallback.load(std::memory_order_relaxed)
+      << " stage_protocol=1"
       << " restores=" << restores.load(std::memory_order_relaxed)
       << " restore_partial=" << restores_partial.load(std::memory_order_relaxed)
       << " layout_hooks=" << barrier_observers_attached.load(std::memory_order_relaxed)
