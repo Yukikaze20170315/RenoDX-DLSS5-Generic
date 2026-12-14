@@ -1671,6 +1671,26 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
                                       const NVSDK_NGX_Handle* handle,
                                       const NVSDK_NGX_Parameter* parameters,
                                       Real&& real) {
+  // Reaper safety valve (STARFIELD-NR-PHASE3): an evaluate on a handle this
+  // add-on force-released must never reach NGX again (use-after-free class).
+  // The decline returns success WITHOUT calling the runtime - the game
+  // composites whatever its output surface already holds for that feature.
+  // A climbing reaped_declines count means the reaper misfired for this
+  // title: set ReapStaleFeaturesSeconds=0 and report the session.
+  if (ReapedHandleSeen(handle)) {
+    const uint64_t declines =
+        reaped_eval_declines.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (declines <= 16) {
+      std::ostringstream text;
+      text << "an evaluate reached a stale-feature-reaped handle (0x"
+           << std::hex << reinterpret_cast<uintptr_t>(handle)
+           << "); declined without calling NGX (ngx[... reaped_declines=N])"
+           << " - the reaper misfired for this title; set"
+              " ReapStaleFeaturesSeconds=0 in [RenoDX.DLSS5]";
+      Log(reshade::log::level::warning, text.str());
+    }
+    return NVSDK_NGX_Result_Success;
+  }
   CallbackScope callback_scope;
   const NgxNesting nesting(&ngx11_call_depth);
   if (!callback_scope || !nesting.outermost || InsideDirectCall()) return real();
@@ -1761,6 +1781,55 @@ using Ngx11EvaluateFn = decltype(&NVSDK_NGX_D3D11_EvaluateFeature);
 using Ngx11EvaluateCFn = decltype(&NVSDK_NGX_D3D11_EvaluateFeature_C);
 using Ngx11ReleaseFn = decltype(&NVSDK_NGX_D3D11_ReleaseFeature);
 
+// STARFIELD-NR-PHASE3: the forced-release half of the stale-feature reaper
+// (declared in dlssnr.hpp above this file's include point).  Publishes the
+// handle to the lock-free decline mirror BEFORE the real call, so an
+// evaluate racing the window is declined instead of forwarded into a dying
+// feature.  The real call runs on the NGX turn, outside runtime_mutex
+// (ReapCollected's contract), through the same family/slot export the
+// create came in on.  Residual race: if two sweeps are in flight at once the
+// mirror can overflow its 32 slots - the cap check in
+// CollectReapCandidatesLocked makes that vanishingly unlikely, and the
+// unbounded reaped_feature_handles set still guards the release path.
+inline void ForceReleaseReapedCandidate(const ReapCandidate& candidate) {
+  {
+    RuntimeLock lock(runtime_mutex);
+    reaped_feature_handles.insert(candidate.handle);
+  }
+  const uint64_t addr = static_cast<uint64_t>(
+      reinterpret_cast<uintptr_t>(candidate.handle));
+  const uint32_t index =
+      reaped_handle_count.fetch_add(1, std::memory_order_acq_rel);
+  if (index < kReapHandleSlots) {
+    reaped_handle_addrs[index].store(addr, std::memory_order_release);
+  }
+  features_reaped.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::ostringstream text;
+    text << "stale-feature reaper: force-released a DLSS feature whose game"
+            " ReleaseFeature never arrived (0x"
+         << std::hex << reinterpret_cast<uintptr_t>(candidate.handle)
+         << std::dec << ", family=" << candidate.family << " slot="
+         << candidate.slot << ") - the game's accounting gap is closed and"
+            " its frame resources return to the pool";
+    Log(reshade::log::level::info, text.str());
+  }
+  if (candidate.family == 1 && candidate.slot >= 0
+      && candidate.slot < kMaxNgxSlots) {
+    const auto real11 = ngx_serial::Serialized(
+        reinterpret_cast<Ngx11ReleaseFn>(
+            ngx11_slot_real[candidate.slot].release));
+    real11(const_cast<NVSDK_NGX_Handle*>(candidate.handle));
+    return;
+  }
+  if (candidate.slot >= 0 && candidate.slot < kMaxNgxSlots) {
+    const auto real12 = ngx_serial::Serialized(
+        reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(
+            ngx_slot_real[candidate.slot].release));
+    real12(const_cast<NVSDK_NGX_Handle*>(candidate.handle));
+  }
+}
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
     ID3D11DeviceContext* context,
@@ -1814,8 +1883,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   // The create block holds D3D11 pointers; the pipeline reads it through a
   // view with no resources at all.
   const bridge::ParameterView view(parameters, nullptr);
-  RuntimeLock lock(runtime_mutex);
-  RegisterCreatedFeatureLocked(*output_handle, feature, &view);
+  std::vector<ReapCandidate> reap_candidates;
+  {
+    RuntimeLock lock(runtime_mutex);
+    RegisterCreatedFeatureLocked(*output_handle, feature, &view, 1, Slot);
+    // The reaper's only trigger: this create proves the game moved on to a
+    // new feature, so anything recorded older and not newest is a leak
+    // candidate (STARFIELD-NR-PHASE3; ReapStaleFeaturesSeconds, default off).
+    CollectReapCandidatesLocked(reap_candidates);
+  }
+  if (!reap_candidates.empty()) ReapCollected(reap_candidates);
   return result;
 }
 
@@ -1854,15 +1931,31 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeature11Slot(
   CallbackScope callback_scope;
   const NgxNesting nesting(&ngx11_call_depth);
   std::optional<BridgeDeviceLock> device_lock;
+  bool reaped_double_release_skip = false;
   if (callback_scope && nesting.outermost && !InsideDirectCall()) {
     // Retire, never free: the stream's last bridged submission may still be
     // on the GPU (the done fence decides).  The set's D3D11 twins are
     // released here, so the device section comes first (BridgeDeviceLock).
     device_lock.emplace();
     RuntimeLock lock(runtime_mutex);
-    ForgetSourceHandleLocked(handle);
-    RetireBridgeSetLocked(handle);
+    if (reaped_feature_handles.count(handle) != 0) {
+      // The reaper already force-released this handle (STARFIELD-NR-PHASE3):
+      // the game's late release must not double-free it inside NGX.
+      reaped_double_release_skip = true;
+      const uint64_t skips =
+          reaped_release_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (skips <= 16) {
+        Log(reshade::log::level::info,
+            "a release reached a stale-feature-reaped handle; the real"
+            " ReleaseFeature call is skipped (no double-free;"
+            " ngx[... reaped_skip=N])");
+      }
+    } else {
+      ForgetSourceHandleLocked(handle);
+      RetireBridgeSetLocked(handle);
+    }
   }
+  if (reaped_double_release_skip) return NVSDK_NGX_Result_Success;
   return real(handle);
 }
 

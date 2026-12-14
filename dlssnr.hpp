@@ -328,6 +328,13 @@ struct NormStream {
 
 struct FeatureState {
   NVSDK_NGX_Feature source_feature = kFeatureDlss;
+  // Stale-feature reaper (STARFIELD-NR-PHASE3, experimental): when this
+  // handle was registered (steady ns) and through which NGX family/slot, so
+  // a forced release can reach the same real export the create did.
+  // created_ns == 0 = untimestamped record (lazy path): never reaped.
+  int64_t created_ns = 0;
+  int8_t ngx_family = 0;  // 0 = D3D12 exports, 1 = D3D11 bridge
+  int8_t ngx_slot = -1;
   uint32_t input_width = 0;
   uint32_t input_height = 0;
   uint32_t output_width = 0;
@@ -1048,6 +1055,44 @@ inline std::unordered_map<const NVSDK_NGX_Handle*, FeatureState> create_contract
 // Evaluates whose block carried a DLSS.Feature.Create.Flags value other than
 // the one the game created the feature with (DATA-12): kept, not adopted.
 inline std::atomic<uint64_t> create_flags_disagree{0};
+// ---- stale-feature reaper (STARFIELD-NR-PHASE3, experimental) ------------
+// The game's DLSS wrapper can create features and never release them:
+// Starfield leaves one unreleased DLSS feature per menu<->field re-arm,
+// each holding its frame resources (field proof 2026-12-13, session 3:
+// create=8 release=4 over_live=0 in 12 minutes - the held features are
+// alive, not address reuse).  With [RenoDX.DLSS5] ReapStaleFeaturesSeconds
+// > 0, every create force-releases recorded DLSS/DLSSD handles that are
+// older than the threshold and are not the newest recorded handle.
+// Safety valves, all telemetry-visible: a reaped handle's evaluate is
+// DECLINED without calling NGX (ReapedHandleSeen, lock-free mirror), and a
+// late game release skips the real call (no double-free).  Default 0 = off.
+constexpr size_t kReapHandleSlots = 32;
+inline std::array<std::atomic<uint64_t>, kReapHandleSlots> reaped_handle_addrs;
+inline std::atomic<uint32_t> reaped_handle_count{0};
+inline std::unordered_set<const NVSDK_NGX_Handle*> reaped_feature_handles;
+inline const NVSDK_NGX_Handle* latest_source_handle = nullptr;
+inline std::atomic_uint32_t reap_stale_features_seconds{0};
+inline std::atomic<uint64_t> features_reaped{0};
+inline std::atomic<uint64_t> reaped_eval_declines{0};
+inline std::atomic<uint64_t> reaped_release_skips{0};
+inline std::atomic_bool reaper_cap_logged{false};
+
+// Lock-free read for the evaluate hot paths: has this handle been
+// force-released?  Writers publish under runtime_mutex BEFORE the real
+// release; an empty scan is one acquire load.
+inline bool ReapedHandleSeen(const NVSDK_NGX_Handle* handle) {
+  const uint32_t count = reaped_handle_count.load(std::memory_order_acquire);
+  if (count == 0) return false;
+  const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  const uint32_t span = (count < kReapHandleSlots) ? count
+                                                    : kReapHandleSlots;
+  for (uint32_t i = 0; i < span; ++i) {
+    if (reaped_handle_addrs[i].load(std::memory_order_relaxed) == addr) {
+      return true;
+    }
+  }
+  return false;
+}
 inline std::unordered_map<uint32_t, StreamlineViewportState> streamline_viewports;
 // std::map keeps node addresses stable; those addresses are used as opaque
 // keys in the existing NGX feature-state table for persistent Streamline
@@ -11895,7 +11940,8 @@ inline std::string ArgGateTelemetry() {
 inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle);
 inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
                                          NVSDK_NGX_Feature feature,
-                                         const NVSDK_NGX_Parameter* parameters) {
+                                         const NVSDK_NGX_Parameter* parameters,
+                                         int family, int slot) {
   if (feature == kFeatureDlssNr) {
     NoteForeignNr(true, "a feature-18 (DLSSNR) create that is not this"
                         " addon's succeeded");
@@ -11932,6 +11978,14 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   }
   FeatureState state = DeriveFeatureState(parameters);
   state.source_feature = feature;
+  // Reaper stamps (STARFIELD-NR-PHASE3): age clock + the family/slot a
+  // forced release must go back through.  DLSS/DLSSD only (the guard above
+  // returned for every other feature), so latest_source_handle tracks the
+  // newest recorded stream - the reaper's one exclusion.
+  state.created_ns = SteadyNowNs();
+  state.ngx_family = static_cast<int8_t>(family);
+  state.ngx_slot = static_cast<int8_t>(slot);
+  latest_source_handle = handle;
   if (const auto stale = features.find(handle); stale != features.end()) {
     ReleaseCom(stale->second.norm.commit);
   }
@@ -11959,6 +12013,7 @@ inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle) {
     ReleaseCom(entry->second.norm.commit);
     features.erase(entry);
   }
+  if (latest_source_handle == handle) latest_source_handle = nullptr;
   created_feature_ids.erase(handle);
   uncreated_dlss_handles.erase(handle);
   block_classified_fg_handles.erase(handle);
@@ -11992,6 +12047,67 @@ inline std::string GameCreateFailureNote(NVSDK_NGX_Result result) {
 }
 
 inline thread_local uint32_t ngx12_call_depth = 0;
+
+// ---- stale-feature reaper helpers (STARFIELD-NR-PHASE3, experimental) -----
+struct ReapCandidate {
+  const NVSDK_NGX_Handle* handle = nullptr;
+  int family = 0;  // 0 = D3D12 exports, 1 = D3D11 bridge
+  int slot = -1;
+};
+
+// Defined in d3d11_bridge.hpp (it needs the bridge's device lock and the
+// D3D11 real-pointer table); forward-declared here because the D3D12 create
+// hook runs above that include.
+inline void ForceReleaseReapedCandidate(const ReapCandidate& candidate);
+inline void RetireBridgeSetLocked(const NVSDK_NGX_Handle* handle);
+
+// Caller holds runtime_mutex.  Collects up to 8 DLSS/DLSSD handles older
+// than the configured threshold that are NOT the newest recorded handle.
+// The forced releases run after the caller drops the lock (ReapCollected):
+// the real NGX call must never run under runtime_mutex.
+inline void CollectReapCandidatesLocked(std::vector<ReapCandidate>& out) {
+  const uint32_t seconds =
+      reap_stale_features_seconds.load(std::memory_order_relaxed);
+  if (seconds == 0) return;
+  if (reaped_handle_count.load(std::memory_order_acquire) >= kReapHandleSlots) {
+    if (!reaper_cap_logged.exchange(true)) {
+      Log(reshade::log::level::warning,
+          "stale-feature reaper: the reaped-handle cap (32) is reached; no "
+          "further features are reaped this session (a gap that large wants "
+          "a restart, not more reaping)");
+    }
+    return;
+  }
+  const int64_t threshold_ns = static_cast<int64_t>(seconds) * 1000000000ll;
+  const int64_t now_ns = SteadyNowNs();
+  for (const auto& entry : features) {
+    if (entry.first == latest_source_handle) continue;
+    if (entry.second.source_feature != kFeatureDlss
+        && entry.second.source_feature != kFeatureDlssd) continue;
+    if (entry.second.created_ns == 0
+        || now_ns - entry.second.created_ns < threshold_ns) continue;
+    out.push_back(ReapCandidate{
+        entry.first, entry.second.ngx_family, entry.second.ngx_slot});
+    if (out.size() >= 8) break;
+  }
+}
+
+// Runs OUTSIDE runtime_mutex.  Per candidate: retire the add-on-side state
+// first (the GPU-lease discipline inside Forget/Retire handles in-flight
+// work), then publish + force-release through the same real export
+// family/slot the create came in on (ForceReleaseReapedCandidate publishes
+// the decline mirror BEFORE the real release, so an evaluate racing the
+// window is declined instead of forwarded into a dying feature).
+inline void ReapCollected(const std::vector<ReapCandidate>& candidates) {
+  for (const ReapCandidate& candidate : candidates) {
+    {
+      RuntimeLock lock(runtime_mutex);
+      ForgetSourceHandleLocked(candidate.handle);
+      if (candidate.family == 1) RetireBridgeSetLocked(candidate.handle);
+    }
+    ForceReleaseReapedCandidate(candidate);
+  }
+}
 
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
@@ -12097,8 +12213,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
       || output_handle == nullptr || *output_handle == nullptr || parameters == nullptr) {
     return result;
   }
-  RuntimeLock lock(runtime_mutex);
-  RegisterCreatedFeatureLocked(*output_handle, feature, parameters);
+  std::vector<ReapCandidate> reap_candidates;
+  {
+    RuntimeLock lock(runtime_mutex);
+    RegisterCreatedFeatureLocked(*output_handle, feature, parameters, 0, Slot);
+    // The reaper's only trigger: this create proves the game moved on to a
+    // new feature, so anything recorded older and not newest is a leak
+    // candidate (STARFIELD-NR-PHASE3; ReapStaleFeaturesSeconds, default off).
+    CollectReapCandidatesLocked(reap_candidates);
+  }
+  if (!reap_candidates.empty()) ReapCollected(reap_candidates);
   return result;
 }
 
@@ -14250,6 +14374,26 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     PFN_NVSDK_NGX_ProgressCallback callback) {
   debug::TouchNgxEval();
   ngx_entry_evaluate[Slot].fetch_add(1, std::memory_order_relaxed);
+  // Reaper safety valve (STARFIELD-NR-PHASE3): an evaluate on a handle this
+  // add-on force-released must never reach NGX again (use-after-free class).
+  // The decline returns success WITHOUT calling the runtime - the game
+  // composites whatever its output surface already holds for that feature.
+  // A climbing reaped_declines count means the reaper misfired for this
+  // title: set ReapStaleFeaturesSeconds=0 and report the session.
+  if (ReapedHandleSeen(handle)) {
+    const uint64_t declines =
+        reaped_eval_declines.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (declines <= 16) {
+      std::ostringstream text;
+      text << "an evaluate reached a stale-feature-reaped handle (0x"
+           << std::hex << reinterpret_cast<uintptr_t>(handle)
+           << "); declined without calling NGX (ngx[... reaped_declines=N])"
+           << " - the reaper misfired for this title; set"
+              " ReapStaleFeaturesSeconds=0 in [RenoDX.DLSS5]";
+      Log(reshade::log::level::warning, text.str());
+    }
+    return NVSDK_NGX_Result_Success;
+  }
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature)>(ngx_slot_real[Slot].evaluate));
   CallbackScope callback_scope;
@@ -14481,6 +14625,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     PFN_NVSDK_NGX_ProgressCallback_C callback) {
   debug::TouchNgxEval();
   ngx_entry_evaluate_c[Slot].fetch_add(1, std::memory_order_relaxed);
+  // Reaper safety valve (STARFIELD-NR-PHASE3): same decline as the C++
+  // export above - a reaped handle never reaches NGX again.
+  if (ReapedHandleSeen(handle)) {
+    reaped_eval_declines.fetch_add(1, std::memory_order_relaxed);
+    return NVSDK_NGX_Result_Success;
+  }
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature_C)>(
           ngx_slot_real[Slot].evaluate_c));
@@ -14638,6 +14788,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(ngx_slot_real[Slot].release));
   bool foreign_last_feature = false;
+  bool reaped_double_release_skip = false;
   // Spans real(): a plugin copy's release forwarding into the core copy is
   // recorded once, by the outermost entry (NgxNesting).
   const NgxNesting nesting(&ngx12_call_depth);
@@ -14645,12 +14796,27 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
     CallbackScope callback_scope;
     if (callback_scope && nesting.outermost && !InsideDirectCall()) {
       RuntimeLock lock(runtime_mutex);
-      // P4 A2: was this the last DLSS feature bound on the NR device?  Read
-      // under the lock that just erased; the teardown itself runs after
-      // real() below, outside every lock.
-      foreign_last_feature = ForgetSourceHandleLocked(handle);
+      if (reaped_feature_handles.count(handle) != 0) {
+        // The reaper already force-released this handle (STARFIELD-NR-PHASE3):
+        // the game's late release must not double-free it inside NGX.
+        reaped_double_release_skip = true;
+        const uint64_t skips =
+            reaped_release_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (skips <= 16) {
+          Log(reshade::log::level::info,
+              "a release reached a stale-feature-reaped handle; the real"
+              " ReleaseFeature call is skipped (no double-free;"
+              " ngx[... reaped_skip=N])");
+        }
+      } else {
+        // P4 A2: was this the last DLSS feature bound on the NR device?  Read
+        // under the lock that just erased; the teardown itself runs after
+        // real() below, outside every lock.
+        foreign_last_feature = ForgetSourceHandleLocked(handle);
+      }
     }
   }
+  if (reaped_double_release_skip) return NVSDK_NGX_Result_Success;
   const NVSDK_NGX_Result release_result = real(handle);
   // P4 A2 (row 25 gap 2, PLAN_DX11_V68.md 4.5): in a FOREIGN session
   // (D3D11-presenting; no D3D12 swapchain will ever exist to trigger
@@ -17848,6 +18014,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
        << " evalc=" << ngx_evalc_entries
        << " release=" << ngx_release_entries
        << " over_live=" << features_created_over_live
+       << " reaped=" << features_reaped.load(std::memory_order_relaxed)
+       << " reaped_declines=" << reaped_eval_declines.load(std::memory_order_relaxed)
+       << " reaped_skip=" << reaped_release_skips.load(std::memory_order_relaxed)
        // NGX calls through the detours that began while another thread was
        // inside one (nvsdk_ngx.h: "NOT thread safe"), and game calls that
        // waited ngx_serial::kGameWait and ran unserialized (ngx_serial.hpp).
@@ -21975,6 +22144,7 @@ inline void ReadIniRawValues() {
       {"NRNormTrace", IniKind::kBool},     {"NRScreenshotPlanes", IniKind::kBool},
       {"UiWelcomed", IniKind::kBool},      {"UiIssueNotice", IniKind::kBool},
       {"NRGlobalTone", IniKind::kFloat},
+      {"ReapStaleFeaturesSeconds", IniKind::kUint},
   };
   const auto check = [](const char* key, IniKind kind) {
     char raw[128] = {};
@@ -22282,6 +22452,11 @@ inline void LoadConfiguration() {
   uint32_t saved_disable_release = kDefaultDisableRelease;
   reshade::get_config_value(
       nullptr, kConfigSection, "NRDisableRelease", saved_disable_release);
+  // STARFIELD-NR-PHASE3: stale-feature reaper threshold (experimental,
+  // default 0 = off).  Applied in the sanitize block beside NRDisableRelease.
+  uint32_t saved_reap_seconds = 0;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "ReapStaleFeaturesSeconds", saved_reap_seconds);
   bool saved_shutdown_quiesce = true;
   reshade::get_config_value(
       nullptr, kConfigSection, "NRShutdownQuiesce", saved_shutdown_quiesce);
@@ -22652,6 +22827,20 @@ inline void LoadConfiguration() {
       SanitizeEnumKey(saved_disable_release, kDefaultDisableRelease, 0u, 1u,
                       "NRDisableRelease"),
       std::memory_order_relaxed);
+  // STARFIELD-NR-PHASE3: the reaper threshold is a duration, not an enum:
+  // 0 = off; anything else clamps into [5, 3600] seconds (a 1-4 typo arms a
+  // 5s window rather than silently disabling the feature).
+  if (saved_reap_seconds != 0) {
+    if (saved_reap_seconds < 5u) saved_reap_seconds = 5u;
+    if (saved_reap_seconds > 3600u) saved_reap_seconds = 3600u;
+    Log(reshade::log::level::info,
+        "stale-feature reaper armed: DLSS/DLSSD features unreleased for "
+        + std::to_string(saved_reap_seconds)
+        + "s are force-released on the next feature create (EXPERIMENTAL;"
+          " ReapStaleFeaturesSeconds=0 disables)");
+  }
+  reap_stale_features_seconds.store(
+      saved_reap_seconds, std::memory_order_relaxed);
   stack_passes = SanitizeEnumKey(
       saved_passes, defaults::kStackPasses, 1u, kMaxNrPasses, "NRPasses");
   // Each pass's own key, so a clamp names the line the player wrote.
